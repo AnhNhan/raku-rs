@@ -7,6 +7,11 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 
+# The dependency stack is staged ahead of the features that use it; don't warn
+# about unused deps while the crates are still scaffolding.
+[workspace.lints.cargo]
+unused_dependencies = "allow"
+
 [workspace.dependencies]
 # Internal: the core engine, consumed by the CLI front-end.
 rakuten-drive = { path = "crates/rakuten-drive" }

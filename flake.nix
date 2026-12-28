@@ -19,7 +19,9 @@
             rustfmt
             clippy
             rust-analyzer
-            # Linker / C toolchain for crates with native bits (e.g. ring via rustls).
+            # Linker / C toolchain. nixpkgs rustc uses clang as its linker driver;
+            # native crates (e.g. ring via rustls) also need a C compiler.
+            clang
             stdenv.cc
             pkg-config
           ];
