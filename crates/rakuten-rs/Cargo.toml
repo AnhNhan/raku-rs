@@ -1,0 +1,18 @@
+[package]
+name = "rakuten-rs"
+description = "CLI for downloading Rakuten Drive share links (front-end over rakuten-drive)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "rakuten-rs"
+path = "src/main.rs"
+
+[dependencies]
+rakuten-drive.workspace = true
+tokio.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
