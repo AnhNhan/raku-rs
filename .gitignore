@@ -4,6 +4,9 @@
 # direnv / nix develop
 /.direnv
 
+# ThinkRail workspace artifacts
+/.thinkrail
+
 # Editor / OS noise
 *.swp
 .DS_Store
