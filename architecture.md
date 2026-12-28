@@ -1,0 +1,103 @@
+---
+id: rakuten-rs-architecture
+type: architecture-design
+status: active
+title: rakuten-rs — architecture
+depends-on: [rakuten-rs-goal]
+---
+
+# rakuten-rs — architecture
+
+> A reusable Rust core that turns a Rakuten Drive share link into a verified,
+> deduped file tree — with a CLI as its first front-end.
+
+## Drivers
+
+- Functional scope lives in the goal (`rakuten-rs-goal`); this doc owns the
+  topology and cross-cutting decisions.
+- Rakuten Drive has **no public API** — the tool rides the same private web API
+  the browser SPA uses, reverse-engineered and liable to change without notice.
+- The download engine must be an **exportable, reusable library crate**; the CLI
+  is one front-end, not the product itself.
+
+## Confirmed download mechanism
+
+Reverse-engineered from the live SPA bundle and a real-download HAR, then verified
+live with plain HTTP — **no auth, no cookies, no reCAPTCHA**:
+
+1. `POST api.rakuten-drive.com/transfer/v1/key/relay/query/{code}` `{}` →
+   `transfer_id`, `server` (the transfer host), `file_count`, `file_size`,
+   `expires_at`.
+2. `GET {server}v1/link/{code}/list?start_pos&end_pos&transfer_id` → paginated
+   file list: `path` (name), `size`, `key` (storage object key), `downloadable`.
+3. Fetch bytes via one of two anonymous transports:
+   - **Per-file:** `POST {server}v1/link/{code}/view` `{path,size}` → a presigned
+     CloudFront URL for that file. **Supports HTTP Range (206).** URLs are
+     short-lived (`Expires`) — mint just-in-time.
+   - **Zip-all:** `POST {server}v1/link/{code}/download/web` `{transfer_id,…}` →
+     one server-generated zip URL. **Ignores Range** (single-stream), but each
+     entry carries CRC-32.
+
+The reCAPTCHA-Enterprise / Firebase-App-Check / Cognito traffic the SPA also emits
+belongs to other features (upload, S3-direct) — **not** required for this download
+path. That resolves the earlier "no browser" feasibility risk.
+
+## System shape
+
+A Cargo workspace with two crates:
+
+- **`rakuten-drive` — the core library crate (exportable).** The download engine
+  and public API: resolve a share link to metadata + file list, then download a
+  transfer (per-file parallel or zip stream) with dedupe + integrity. Async,
+  front-end-agnostic, returning plain serializable results and typed errors; no
+  CLI / terminal dependencies. Internally:
+  - **api** — the private-API client (relay/query + list + view/download/web);
+    owns the anonymous handshake and presigned-URL expiry.
+  - **fetch** — byte source: per-file presigned GET with Range/parallel, or a
+    single zip stream.
+  - **extract** — bytes → file tree: direct per-file writes or streaming zip
+    extraction; dedupe; integrity; folder structure.
+- **`rakuten-rs` — the CLI binary crate.** A thin front-end over the core: link
+  intake (args / file / stdin), `--out`, `--zip`, concurrency, progress, exit
+  codes.
+
+The core's public API is the boundary: the CLI wraps it without reaching into
+internals, and the dependency runs one way (CLI → core).
+
+## Decisions
+
+- **Exportable core crate.** Workspace = core lib (`rakuten-drive`) + CLI bin
+  (`rakuten-rs`). The core is publishable / reusable on its own; the CLI depends
+  on it, never the reverse.
+- **Front-end-agnostic core.** The core exposes a clean async API returning plain
+  serializable data with no CLI / terminal types — the download engine is
+  reusable, and the CLI is just one front-end.
+- **Two transports, one flag.** Default **per-file**: a presigned URL per file,
+  concurrent + Range, written straight to disk (no zip → none of the malformed
+  zip dupes). `--zip` (verified mode): stream the server zip and extract as it
+  arrives, checking CRC-32. *Streaming unzip works* — zip local headers are
+  sequential; only the zip **download** is single-stream (no Range).
+- **Parallel via per-file Range.** Concurrent files and/or byte ranges, bounded by
+  a concurrency flag. The zip path is single-stream by server behavior.
+- **Integrity per mode.** Per-file: verify size against the list (+ TLS); no
+  server content-hash exists (ETag is multipart, key ≠ content hash). Zip mode:
+  verify each entry's CRC-32.
+- **Dedupe identical bytes.** Collapse byte-identical entries whose names match
+  exactly or differ only by whitespace; keep the cleaner name; never silently
+  overwrite differing content (keep both, report). Most relevant to the zip path.
+- **Per-link isolation.** A bad/expired/protected link never aborts the batch;
+  meaningful exit codes.
+
+## Invariants
+
+- No Rakuten account / login; the core never authenticates as a user.
+- The core crate has no CLI / terminal dependencies; results are plain
+  serializable data.
+- Never silently overwrite a differing file; dedupe only byte-identical content.
+- Files preserve the transfer's folder structure under the output directory.
+
+## Out of scope
+
+- Account / My Links management, upload, saving into your own drive (per goal).
+- Password-protected links (excluded by decision).
+- Resume of interrupted downloads (deferred by the user).
