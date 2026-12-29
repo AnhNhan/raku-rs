@@ -206,10 +206,7 @@ mod socket {
                 panic!("first claim should be Primary");
             };
 
-            let forwarded = claim(
-                &p,
-                &["https://www.rakuten-drive.com/dl/ABC123".to_string()],
-            );
+            let forwarded = claim(&p, &["https://www.rakuten-drive.com/dl/ABC123".to_string()]);
             assert!(matches!(forwarded, Claim::Forwarded));
 
             let received = rt

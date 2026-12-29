@@ -11,9 +11,11 @@ let
     _module.args.rakutenPackages = {
       rakuten-rs = pkgs.hello;
       rakuten-ui = pkgs.hello;
+      rakuten-mcp = pkgs.hello;
     };
     programs.rakuten.cli.enable = true;
     programs.rakuten.gui.enable = true;
+    programs.rakuten.mcp.enable = true;
     programs.rakuten.defaultDownloadDir = "/srv/rakuten";
   };
 
@@ -97,6 +99,7 @@ let
           _module.args.rakutenPackages = {
             rakuten-rs = pkgs.hello;
             rakuten-ui = pkgs.hello;
+            rakuten-mcp = pkgs.hello;
           };
         }
       ];
@@ -112,12 +115,14 @@ let
       nixos.environment.systemPackages == [
         nixos.programs.rakuten.cli.package
         nixos.programs.rakuten.gui.package
+        nixos.programs.rakuten.mcp.package
       ];
     assert stripped home.xdg.configFile."rakuten-rs/defaults.toml".text == stripped expected;
     assert
       home.home.packages == [
         home.programs.rakuten.cli.package
         home.programs.rakuten.gui.package
+        home.programs.rakuten.mcp.package
       ];
     assert quiet.environment.etc == { };
     assert quiet.environment.systemPackages == [ ];

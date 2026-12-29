@@ -1,8 +1,9 @@
 name: release
 
-# Cross-platform release builds for Linux (x86_64/aarch64 glibc + static musl CLI),
+# Cross-platform release builds for Linux (x86_64/aarch64 glibc + .deb/.rpm + static musl CLI/MCP),
 # Windows x86_64 MSVC (cross-compiled from Linux via cargo-xwin), and macOS universal
-# (x86_64 + aarch64 lipo'd when a Mac runner is available).
+# (x86_64 + aarch64 lipo'd, non-blocking). On `v*` tags, the `release` job publishes all
+# artifacts plus a combined SHA256SUMS.txt to GitHub Releases.
 on:
   push:
     tags: ['v*']
@@ -13,6 +14,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  NFPM_VERSION: "2.48.0"
 
 jobs:
   linux-x86_64-gnu:
@@ -29,7 +31,9 @@ jobs:
         env:
           TARGET: x86_64-unknown-linux-gnu
           TAG: ${{ github.ref_name }}
-          BINARIES: rakuten-rs rakuten-ui
+          BINARIES: rakuten-rs rakuten-ui rakuten-mcp
+          DEB_ARCH: amd64
+          RPM_ARCH: x86_64
         run: bash packaging/package-release.sh
       - uses: actions/upload-artifact@v7
         with:
@@ -48,13 +52,13 @@ jobs:
       - name: Install musl tools
         run: apt-get update -qq && apt-get install -y -qq --no-install-recommends musl-tools
       - run: rustup target add x86_64-unknown-linux-musl
-      - name: Build headless static CLI
-        run: cargo build --release --locked --target x86_64-unknown-linux-musl -p rakuten-rs
+      - name: Build headless static CLI + MCP
+        run: cargo build --release --locked --target x86_64-unknown-linux-musl -p rakuten-rs -p rakuten-mcp
       - name: Package
         env:
           TARGET: x86_64-unknown-linux-musl
           TAG: ${{ github.ref_name }}
-          BINARIES: rakuten-rs
+          BINARIES: rakuten-rs rakuten-mcp
         run: bash packaging/package-release.sh
       - uses: actions/upload-artifact@v7
         with:
@@ -89,7 +93,9 @@ jobs:
         env:
           TARGET: aarch64-unknown-linux-gnu
           TAG: ${{ github.ref_name }}
-          BINARIES: rakuten-rs rakuten-ui
+          BINARIES: rakuten-rs rakuten-ui rakuten-mcp
+          DEB_ARCH: arm64
+          RPM_ARCH: aarch64
         run: bash packaging/package-release.sh
       - uses: actions/upload-artifact@v7
         with:
@@ -119,7 +125,7 @@ jobs:
         env:
           TARGET: x86_64-pc-windows-msvc
           TAG: ${{ github.ref_name }}
-          BINARIES: rakuten-rs.exe rakuten-ui.exe
+          BINARIES: rakuten-rs.exe rakuten-ui.exe rakuten-mcp.exe
           FORMAT: zip
         run: bash packaging/package-release.sh
       - uses: actions/upload-artifact@v7
@@ -130,6 +136,7 @@ jobs:
 
   macos-universal:
     runs-on: macos-latest
+    continue-on-error: true
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@1.91
@@ -145,18 +152,62 @@ jobs:
       - name: lipo universal
         run: |
           mkdir -p target/apple-darwin-universal/release
-          lipo -create -output target/apple-darwin-universal/release/rakuten-rs \
-            target/aarch64-apple-darwin/release/rakuten-rs target/x86_64-apple-darwin/release/rakuten-rs
-          lipo -create -output target/apple-darwin-universal/release/rakuten-ui \
-            target/aarch64-apple-darwin/release/rakuten-ui target/x86_64-apple-darwin/release/rakuten-ui
+          for bin in rakuten-rs rakuten-ui rakuten-mcp; do
+            lipo -create -output "target/apple-darwin-universal/release/${bin}" \
+              "target/aarch64-apple-darwin/release/${bin}" \
+              "target/x86_64-apple-darwin/release/${bin}"
+          done
       - name: Package
         env:
           TARGET: apple-darwin-universal
           TAG: ${{ github.ref_name }}
-          BINARIES: rakuten-rs rakuten-ui
+          BINARIES: rakuten-rs rakuten-ui rakuten-mcp
         run: bash packaging/package-release.sh
       - uses: actions/upload-artifact@v7
         with:
           name: release-macos-universal
           path: dist/
           if-no-files-found: error
+
+  release:
+    needs:
+      - linux-x86_64-gnu
+      - linux-x86_64-musl
+      - linux-aarch64-gnu
+      - windows-x86_64
+      - macos-universal
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') &&
+      needs.linux-x86_64-gnu.result == 'success' &&
+      needs.linux-x86_64-musl.result == 'success' &&
+      needs.linux-aarch64-gnu.result == 'success' &&
+      needs.windows-x86_64.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+      - name: Combine checksums & build release notes
+        run: |
+          shopt -s nullglob
+          cat dist/*.sha256 | sort -k2 > SHA256SUMS.txt
+          {
+            echo "## rakuten-rs ${GITHUB_REF_NAME}"
+            echo ""
+            echo "### Artifacts"
+            echo ""
+            echo '```'
+            cat SHA256SUMS.txt
+            echo '```'
+          } > RELEASE_NOTES.md
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          shopt -s nullglob
+          gh release create "$GITHUB_REF_NAME" \
+            --title "rakuten-rs ${GITHUB_REF_NAME}" \
+            --notes-file RELEASE_NOTES.md \
+            dist/*.tar.gz dist/*.zip dist/*.deb dist/*.rpm dist/*.sha256 SHA256SUMS.txt

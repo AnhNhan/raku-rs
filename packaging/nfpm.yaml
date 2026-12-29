@@ -6,7 +6,7 @@ section: net
 priority: optional
 maintainer: "rakuten-rs maintainers"
 description: |
-  Native Rust client for Rakuten Drive share links (CLI and desktop UI).
+  Native Rust client for Rakuten Drive share links (CLI, MCP server, and desktop UI).
   Unofficial client; not affiliated with Rakuten.
 homepage: https://github.com/AnhNhan/rakuten-rs
 license: "MIT OR Apache-2.0"
@@ -18,6 +18,10 @@ contents:
       mode: 0755
   - src: target/pkg/rakuten-ui
     dst: /usr/bin/rakuten-ui
+    file_info:
+      mode: 0755
+  - src: target/pkg/rakuten-mcp
+    dst: /usr/bin/rakuten-mcp
     file_info:
       mode: 0755
   - src: packaging/rakuten-ui.desktop

@@ -42,7 +42,7 @@ if [ -n "${DEB_ARCH:-}" ] && [ -n "${RPM_ARCH:-}" ]; then
     curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz" \
       | tar -xz -C .cache/nfpm nfpm
   fi
-  cp "target/${TARGET}/release/rakuten-rs" "target/${TARGET}/release/rakuten-ui" target/pkg/
+  cp "target/${TARGET}/release/rakuten-rs" "target/${TARGET}/release/rakuten-ui" "target/${TARGET}/release/rakuten-mcp" target/pkg/
   VERSION="${TAG#v}" NFPM_ARCH="$DEB_ARCH" .cache/nfpm/nfpm package --config packaging/nfpm.yaml \
     --packager deb --target "dist/rakuten-rs-${TAG}-${DEB_ARCH}.deb"
   VERSION="${TAG#v}" NFPM_ARCH="$DEB_ARCH" .cache/nfpm/nfpm package --config packaging/nfpm.yaml \

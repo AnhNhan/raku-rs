@@ -20,6 +20,9 @@ in
       # `share/applications` out of `environment.systemPackages` automatically.
       environment.systemPackages = [ cfg.gui.package ];
     })
+    (lib.mkIf cfg.mcp.enable {
+      environment.systemPackages = [ cfg.mcp.package ];
+    })
     (lib.mkIf (cfg.settingsFile != "") {
       # Readable by everyone, writable by nobody: `Config::load` reads this as the lowest
       # layer and never writes it.

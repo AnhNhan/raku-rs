@@ -248,7 +248,11 @@ pub(crate) fn use_app_state(boot: BootConfig) -> App {
         .as_ref()
         .map(|p| p.display().to_string())
         .or(saved.out_dir)
-        .or_else(|| boot.default_out_dir.as_ref().map(|p| p.display().to_string()))
+        .or_else(|| {
+            boot.default_out_dir
+                .as_ref()
+                .map(|p| p.display().to_string())
+        })
         .unwrap_or_else(|| platform::default_out_dir().display().to_string());
 
     let init_mode = match boot.args.zip {

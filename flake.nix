@@ -145,6 +145,29 @@
             };
           };
 
+          rakuten-mcp = pkgs.rustPlatform.buildRustPackage {
+            pname = "rakuten-mcp";
+            inherit version;
+            src = workspaceSrc;
+            cargoLock.lockFile = ./Cargo.lock;
+            cargoBuildFlags = [
+              "-p"
+              "rakuten-mcp"
+            ];
+            cargoTestFlags = [
+              "-p"
+              "rakuten-mcp"
+            ];
+            meta = {
+              description = "MCP server (stdio) for downloading Rakuten Drive share links";
+              license = with lib.licenses; [
+                mit
+                asl20
+              ];
+              mainProgram = "rakuten-mcp";
+            };
+          };
+
           default = self.packages.${system}.rakuten-rs;
         };
 
@@ -156,6 +179,10 @@
           rakuten-ui = {
             type = "app";
             program = "${self.packages.${system}.rakuten-ui}/bin/rakuten-ui";
+          };
+          rakuten-mcp = {
+            type = "app";
+            program = "${self.packages.${system}.rakuten-mcp}/bin/rakuten-mcp";
           };
           default = self.apps.${system}.rakuten-rs;
         };

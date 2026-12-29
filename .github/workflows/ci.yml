@@ -23,3 +23,11 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo test --workspace
+
+  nix-module-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: DeterminateSystems/nix-installer-action@main
+      - name: Evaluate NixOS & Home Manager modules
+        run: nix build .#checks.x86_64-linux.rakuten-module --no-link

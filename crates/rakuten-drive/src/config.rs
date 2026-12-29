@@ -151,8 +151,9 @@ impl Config {
     /// Load from explicit paths (used by tests and callers with custom roots).
     pub fn load_from(paths: &Paths) -> Result<Self> {
         let mut cfg = match std::fs::read_to_string(&paths.config_file) {
-            Ok(text) => toml::from_str::<Config>(&text)
-                .map_err(|e| ConfigError::Format(format!("{}: {e}", paths.config_file.display())))?,
+            Ok(text) => toml::from_str::<Config>(&text).map_err(|e| {
+                ConfigError::Format(format!("{}: {e}", paths.config_file.display()))
+            })?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config::default(),
             Err(e) => {
                 return Err(ConfigError::Storage(format!(

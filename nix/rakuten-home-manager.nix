@@ -20,6 +20,9 @@ in
       # is already on XDG_DATA_DIRS.
       home.packages = [ cfg.gui.package ];
     })
+    (lib.mkIf cfg.mcp.enable {
+      home.packages = [ cfg.mcp.package ];
+    })
     (lib.mkIf (cfg.settingsFile != "") {
       # `defaults.toml`, never `config.toml`: the user's own `config.toml` remains writable
       # and takes precedence over this module-owned layer.

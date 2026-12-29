@@ -47,6 +47,15 @@ in
       '';
     };
 
+    mcp.enable = lib.mkEnableOption "the `rakuten-mcp` stdio MCP server on PATH";
+
+    mcp.package = lib.mkOption {
+      type = lib.types.package;
+      default = rakutenPackages.rakuten-mcp;
+      defaultText = lib.literalExpression "rakutenPackages.rakuten-mcp";
+      description = "The package that provides `rakuten-mcp`.";
+    };
+
     defaultDownloadDir = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
@@ -61,8 +70,8 @@ in
     settingsFile = lib.mkOption {
       type = lib.types.lines;
       default =
-        lib.warnIf (settingsText != "" && !cfg.cli.enable && !cfg.gui.enable)
-          "programs.rakuten declares defaultDownloadDir but installs neither face: set programs.rakuten.cli.enable or programs.rakuten.gui.enable."
+        lib.warnIf (settingsText != "" && !cfg.cli.enable && !cfg.gui.enable && !cfg.mcp.enable)
+          "programs.rakuten declares defaultDownloadDir but installs no face: set programs.rakuten.{cli,gui,mcp}.enable."
           settingsText;
       internal = true;
       description = "The declarative config layer, rendered.";
