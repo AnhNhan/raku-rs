@@ -18,10 +18,13 @@ report results, return meaningful exit codes. No download logic of its own.
 - `LINKS` — full `…/dl/{code}` URLs or bare codes.
 - `--out <DIR>` — output directory (default `.`).
 - `--zip[=raw|extract]` — bare `--zip` saves the raw `.zip`; `--zip=extract`
-  extracts + CRC-32 verifies.
+  unzips as it downloads + CRC-32 verifies.
 - `--concurrency <N>` — concurrent files per transfer (default 8).
 - `--links-file <FILE>` — read links from a file (one per line).
 - `--quiet` — silence progress.
+- `--json` — print a machine-readable report (`{exit, results[link/exit/detail]}`)
+  to stdout; human progress is suppressed so stdout stays pure JSON. Exit codes
+  unchanged.
 
 ## Intake
 
@@ -38,11 +41,17 @@ piped. No links and a TTY stdin → usage error. Dedupes preserving order.
 
 - Per link: `resolve_meta`; then per-file → `list_all` pages +
   `fetch_transfer_with_progress`; raw zip → `fetch_zip`; `--zip=extract` →
-  `fetch_zip` to a temp dir + `extract_zip` to `--out/<code>`.
+  `extract_zip_stream` to `--out/<code>` (no temp archive; fail-fast, finished
+  files stay).
 - `list_all` walks `list_files` pages (200) until `file_count` is reached.
 - Batch: per-link isolation; a bad link never aborts the others; returns the max
   exit code across links.
-- Progress: per-link + per-file on stderr; `--quiet` silences; stdout stays clean.
+- Progress: per-link + per-file (per-entry in extract mode) on stderr; `--quiet`
+  silences; stdout stays clean.
+- Extract mode: CRC failures or a central-directory disagreement → exit 1; a
+  truncated stream → exit 6. A file-count/byte-total mismatch (`check_against`)
+  only warns — stderr line plus `count_check` / `warning` in the `--json` detail —
+  and does not change the exit code.
 
 ## Exit codes
 
@@ -51,6 +60,5 @@ piped. No links and a TTY stdin → usage error. Dedupes preserving order.
 
 ## Boundary
 
-- Depends on the core (`rakuten-drive`) + `clap` / `tokio` / `tempfile`; no
-  download logic.
+- Depends on the core (`rakuten-drive`) + `clap` / `tokio`; no download logic.
 - Wraps the core's public API; never reaches into internals.

@@ -1,40 +1,76 @@
 [workspace]
 resolver = "2"
-members = ["crates/rakuten-drive", "crates/rakuten-mcp", "crates/rakuten-rs"]
+members = [
+    "crates/rakuten-drive",
+    "crates/rakuten-mcp",
+    "crates/rakuten-rs",
+    "crates/rakuten-ui",
+]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.85"
+# 1.91 is the MSRV floor declared by the Dioxus Native / Blitz renderer stack
+# (blitz-*, stylo_taffy, accesskit_xplat).
+rust-version = "1.91"
+license = "MIT OR Apache-2.0"
 
 # The dependency stack is staged ahead of the features that use it; don't warn
-# about unused deps while the crates are still scaffolding.
+# about unused deps while the crates are still evolving.
 [workspace.lints.cargo]
 unused_dependencies = "allow"
 
 [workspace.dependencies]
-# Internal: the core engine, consumed by the CLI front-end.
+# Internal: the core engine, consumed by the CLI and desktop UI front-ends.
 rakuten-drive = { path = "crates/rakuten-drive" }
 
 # Async runtime + HTTP (rustls, no OpenSSL).
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "sync", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "net", "sync", "time"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "http2"] }
 futures = "0.3"
 bytes = "1"
 
-# Serialization + errors.
+# Serialization + errors + prefs.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+toml = "0.9"
 thiserror = "2"
 
 # Archive extraction + content hashing (dedupe / integrity).
 zip = { version = "2", default-features = false, features = ["deflate"] }
+flate2 = "1"
+crc32fast = "1"
 sha2 = "0.10"
+base64 = "0.22"
 
-# CLI + logging.
+# CLI + logging + platform directories.
 clap = { version = "4", features = ["derive"] }
+dirs = "6"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Desktop UI (Dioxus Native / Blitz). `net` stays off so `blitz-net` never drags
+# native-tls/OpenSSL into our rustls-only graph; `data-uri` loads bundled woff2 fonts.
+dioxus-native = { version = "=0.8.0-alpha.4", default-features = false, features = [
+    "accessibility",
+    "data-uri",
+    "html",
+    "svg",
+    "system-fonts",
+    "file-dialog",
+    "vello-gpu",
+    "woff",
+    "text-transform-icu",
+    "apple-font-embolden",
+    "prelude",
+    "scrollbars",
+] }
+rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
+arboard = { version = "3.4", default-features = false, features = ["wayland-data-control"] }
+
+# Test-only: mock HTTP server for unit and headless UI tests.
+wiremock = "0.6"
+tempfile = "3"
 
 # MCP server SDK (official). default-features off drops chrono
 # (RUSTSEC-2026-0543); transport-io is the stdio server transport.
@@ -52,6 +88,23 @@ rmcp = {
     ],
 }
 
-# Test-only: mock HTTP server for the core's unit tests.
-wiremock = "0.6"
-tempfile = "3"
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+# Optimize dependencies (stylo/blitz/vello/wgpu) in dev builds so the native renderer
+# stays responsive and debug binaries remain compact while workspace crates stay debuggable.
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+# Vendored targeted fixes for blitz-dom and blitz-paint 0.3.0-beta.6 (pinned by
+# dioxus-native 0.8.0-alpha.4): scroll hit-test clipping, flush liveness on dropped
+# SlotMap keys, and zero-width rounded border NaN angles. See vendor/README.md.
+[patch.crates-io]
+blitz-dom = { path = "vendor/blitz-dom" }
+blitz-paint = { path = "vendor/blitz-paint" }

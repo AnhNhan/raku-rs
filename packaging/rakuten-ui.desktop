@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Rakuten RS
+GenericName=Share-link downloader
+Comment=Download Rakuten Drive share links directly to disk
+Exec=rakuten-ui %U
+Icon=rakuten-ui
+Categories=Network;FileTransfer;
+Keywords=rakuten;drive;download;share;
+StartupNotify=true
+StartupWMClass=rakuten-ui

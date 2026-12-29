@@ -13,6 +13,7 @@ use rmcp::{schemars, tool, tool_handler, tool_router, ErrorData as McpError, Ser
 use serde_json::json;
 
 use rakuten_drive::api::{ApiClient, TransferMeta};
+use rakuten_drive::config::Config;
 use rakuten_drive::fetch::{FetchOptions, Fetcher, Outcome};
 use rakuten_drive::stream::{self, EntryOutcome};
 
@@ -45,22 +46,30 @@ pub struct JobArgs {
     pub job_id: String,
 }
 
-/// MCP server state: the API client + the shared job registry.
+/// MCP server state: the API client, default output directory, and shared job registry.
 #[derive(Clone)]
 pub struct RakutenMcp {
     api: ApiClient,
     jobs: Arc<JobManager>,
+    default_out_dir: Option<PathBuf>,
 }
 
 impl RakutenMcp {
     pub fn new() -> Self {
-        Self::with_api(ApiClient::new())
+        let default_out_dir = Config::load().ok().and_then(|c| c.target_dir());
+        Self {
+            api: ApiClient::new(),
+            jobs: Arc::new(JobManager::new()),
+            default_out_dir,
+        }
     }
 
+    #[cfg(test)]
     fn with_api(api: ApiClient) -> Self {
         Self {
             api,
             jobs: Arc::new(JobManager::new()),
+            default_out_dir: None,
         }
     }
 
@@ -97,7 +106,12 @@ impl RakutenMcp {
             .resolve_meta(&args.link)
             .await
             .map_err(|e| e.to_string())?;
-        let out_dir = PathBuf::from(args.out_dir.clone().unwrap_or_else(|| ".".into()));
+        let out_dir = args
+            .out_dir
+            .clone()
+            .map(PathBuf::from)
+            .or_else(|| self.default_out_dir.clone())
+            .unwrap_or_else(|| PathBuf::from("."));
         let concurrency = args.concurrency.unwrap_or(8);
 
         let id = self.jobs.create(&args.link, mode);
@@ -272,7 +286,24 @@ async fn run_job(
             )
             .await
             .map_err(|e| e.to_string())?;
-            serde_json::to_value(report).map_err(|e| e.to_string())
+            let cc = report.check_against(&meta);
+            let mut result = serde_json::to_value(&report).map_err(|e| e.to_string())?;
+            if let Some(obj) = result.as_object_mut() {
+                obj.insert(
+                    "count_check".into(),
+                    serde_json::to_value(cc).map_err(|e| e.to_string())?,
+                );
+                if !cc.ok() {
+                    obj.insert(
+                        "warning".into(),
+                        serde_json::json!(format!(
+                            "expected {} files / {} bytes, got {} / {}",
+                            cc.expected_files, cc.expected_bytes, cc.actual_files, cc.actual_bytes
+                        )),
+                    );
+                }
+            }
+            Ok(result)
         }
     }
 }
@@ -463,5 +494,79 @@ mod tests {
 
         client.cancel().await.unwrap();
         let _ = server_task.await;
+    }
+
+    fn make_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        use std::io::{Cursor, Write};
+        let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, data) in entries {
+            w.start_file(*name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            w.write_all(data).unwrap();
+        }
+        w.finish().unwrap().into_inner()
+    }
+
+    #[tokio::test]
+    async fn zip_extract_count_check_in_result() {
+        let server = MockServer::start().await;
+        let zip = make_zip(&[("a.jpg", b"hello"), ("b.jpg", b"world!")]);
+        // relay claims 3 files; the archive holds 2 -> count_check mismatch + warning.
+        Mock::given(method("POST"))
+            .and(path(format!("/transfer/v1/key/relay/query/{CODE}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "key": CODE, "transfer_id": "tid", "server": server.uri(),
+                "file_count": 3, "file_size": 11, "expires_at": FUTURE,
+                "has_password": false, "summary": "mock"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(format!("/transfer/v1/key/search/{CODE}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(format!("/v1/link/{CODE}/download/web")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "url": format!("{}/zip", server.uri())
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/zip"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(zip))
+            .mount(&server)
+            .await;
+
+        let api = ApiClient::with_api_base(server.uri());
+        let mcp = RakutenMcp::with_api(api);
+        let dir = tempfile::tempdir().unwrap();
+        let start = mcp
+            .start_download(&DownloadArgs {
+                link: CODE.into(),
+                out_dir: Some(dir.path().display().to_string()),
+                mode: Some("zip-extract".into()),
+                concurrency: None,
+            })
+            .await
+            .unwrap();
+        let job_id = start["job_id"].as_str().unwrap().to_string();
+        let mut snap = mcp.job_json(&job_id).unwrap();
+        for _ in 0..100 {
+            if snap["status"] != "running" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            snap = mcp.job_json(&job_id).unwrap();
+        }
+        assert_eq!(snap["status"], "completed", "snapshot: {snap}");
+        assert_eq!(snap["result"]["extracted"], 2);
+        assert_eq!(snap["result"]["count_check"]["expected_files"], 3);
+        assert_eq!(snap["result"]["count_check"]["actual_files"], 2);
+        assert!(snap["result"]["warning"]
+            .as_str()
+            .unwrap()
+            .contains("expected 3 files"));
     }
 }

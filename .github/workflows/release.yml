@@ -1,0 +1,162 @@
+name: release
+
+# Cross-platform release builds for Linux (x86_64/aarch64 glibc + static musl CLI),
+# Windows x86_64 MSVC (cross-compiled from Linux via cargo-xwin), and macOS universal
+# (x86_64 + aarch64 lipo'd when a Mac runner is available).
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux-x86_64-gnu:
+    runs-on: ubuntu-latest
+    container: rust:1.91-bookworm
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-x86_64-gnu
+      - name: Build
+        run: cargo build --release --locked --target x86_64-unknown-linux-gnu
+      - name: Package
+        env:
+          TARGET: x86_64-unknown-linux-gnu
+          TAG: ${{ github.ref_name }}
+          BINARIES: rakuten-rs rakuten-ui
+        run: bash packaging/package-release.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-linux-x86_64-gnu
+          path: dist/
+          if-no-files-found: error
+
+  linux-x86_64-musl:
+    runs-on: ubuntu-latest
+    container: rust:1.91-bookworm
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-x86_64-musl
+      - name: Install musl tools
+        run: apt-get update -qq && apt-get install -y -qq --no-install-recommends musl-tools
+      - run: rustup target add x86_64-unknown-linux-musl
+      - name: Build headless static CLI
+        run: cargo build --release --locked --target x86_64-unknown-linux-musl -p rakuten-rs
+      - name: Package
+        env:
+          TARGET: x86_64-unknown-linux-musl
+          TAG: ${{ github.ref_name }}
+          BINARIES: rakuten-rs
+        run: bash packaging/package-release.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-linux-x86_64-musl
+          path: dist/
+          if-no-files-found: error
+
+  linux-aarch64-gnu:
+    runs-on: ubuntu-latest
+    container: rust:1.91-bookworm
+    env:
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+      PKG_CONFIG_ALLOW_CROSS: "1"
+      PKG_CONFIG_LIBDIR: /usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-aarch64-gnu
+      - name: Install cross toolchain + arm64 fontconfig
+        run: |
+          if [ -f /etc/apt/sources.list.d/debian.sources ]; then
+            sed -ri 's/^Architectures: (.*)$/Architectures: \1 arm64/' /etc/apt/sources.list.d/debian.sources
+          fi
+          dpkg --add-architecture arm64
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross libfontconfig1-dev:arm64
+      - run: rustup target add aarch64-unknown-linux-gnu
+      - name: Build
+        run: cargo build --release --locked --target aarch64-unknown-linux-gnu
+      - name: Package
+        env:
+          TARGET: aarch64-unknown-linux-gnu
+          TAG: ${{ github.ref_name }}
+          BINARIES: rakuten-rs rakuten-ui
+        run: bash packaging/package-release.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-linux-aarch64-gnu
+          path: dist/
+          if-no-files-found: error
+
+  windows-x86_64:
+    runs-on: ubuntu-latest
+    container: rust:1.91-bookworm
+    env:
+      XWIN_CACHE_DIR: ${{ github.workspace }}/.cache/xwin
+      XWIN_ACCEPT_EULA: "1"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-x86_64
+      - name: Install clang/lld + cargo-xwin
+        run: |
+          apt-get update -qq && apt-get install -y -qq --no-install-recommends clang lld llvm zip
+          command -v cargo-xwin >/dev/null || cargo install cargo-xwin --locked
+      - run: rustup target add x86_64-pc-windows-msvc
+      - name: Build
+        run: cargo xwin build --release --locked --target x86_64-pc-windows-msvc
+      - name: Package
+        env:
+          TARGET: x86_64-pc-windows-msvc
+          TAG: ${{ github.ref_name }}
+          BINARIES: rakuten-rs.exe rakuten-ui.exe
+          FORMAT: zip
+        run: bash packaging/package-release.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-windows-x86_64
+          path: dist/
+          if-no-files-found: error
+
+  macos-universal:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@1.91
+        with:
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: macos-universal
+      - name: Build both architectures
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+      - name: lipo universal
+        run: |
+          mkdir -p target/apple-darwin-universal/release
+          lipo -create -output target/apple-darwin-universal/release/rakuten-rs \
+            target/aarch64-apple-darwin/release/rakuten-rs target/x86_64-apple-darwin/release/rakuten-rs
+          lipo -create -output target/apple-darwin-universal/release/rakuten-ui \
+            target/aarch64-apple-darwin/release/rakuten-ui target/x86_64-apple-darwin/release/rakuten-ui
+      - name: Package
+        env:
+          TARGET: apple-darwin-universal
+          TAG: ${{ github.ref_name }}
+          BINARIES: rakuten-rs rakuten-ui
+        run: bash packaging/package-release.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-macos-universal
+          path: dist/
+          if-no-files-found: error

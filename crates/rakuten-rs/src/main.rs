@@ -8,8 +8,10 @@ use std::process::ExitCode;
 
 use clap::{Parser, ValueEnum};
 use rakuten_drive::api::{ApiClient, ApiError};
-use rakuten_drive::extract::extract_zip;
+use rakuten_drive::config::Config;
+use rakuten_drive::extract::ExtractError;
 use rakuten_drive::fetch::{FetchError, FetchOptions, Fetcher, Outcome};
+use rakuten_drive::stream::{self, EntryOutcome, ZipStreamError};
 
 /// Exit codes (distinct per error class); a batch returns the max across links.
 mod exit {
@@ -32,11 +34,11 @@ struct Cli {
     /// Share links (full URL or bare code). If none, read --links-file or stdin.
     links: Vec<String>,
 
-    /// Output directory.
-    #[arg(long, default_value = ".")]
-    out: PathBuf,
+    /// Output directory (defaults to configured target_dir, else ".").
+    #[arg(long)]
+    out: Option<PathBuf>,
 
-    /// Zip mode: bare --zip saves the raw .zip; --zip=extract extracts it.
+    /// Zip mode: bare --zip saves the raw .zip; --zip=extract unzips as it downloads.
     #[arg(long, value_enum, num_args(0..=1), default_missing_value = "raw")]
     zip: Option<ZipMode>,
 
@@ -63,6 +65,14 @@ impl Cli {
     fn verbose(&self) -> bool {
         !self.quiet && !self.json
     }
+
+    /// Resolve effective output directory: `--out` > layered config > `.`.
+    fn resolve_out(&self, config: &Config) -> PathBuf {
+        self.out
+            .clone()
+            .or_else(|| config.target_dir())
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
@@ -87,6 +97,15 @@ async fn main() -> ExitCode {
         }
     };
 
+    let config = match Config::load() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("warning: ignoring invalid config ({e})");
+            Config::default()
+        }
+    };
+    let out_dir = cli.resolve_out(&config);
+
     let api = ApiClient::new();
     let fetcher = Fetcher::new(
         api.clone(),
@@ -99,7 +118,7 @@ async fn main() -> ExitCode {
     let mut worst = exit::OK;
     let mut details = Vec::new();
     for link in &links {
-        let (code, detail) = process_link(&api, &fetcher, link, &cli).await;
+        let (code, detail) = process_link(&api, &fetcher, link, &cli, &out_dir).await;
         worst = worst.max(code);
         if cli.json {
             details.push(serde_json::json!({ "link": link, "exit": code, "detail": detail }));
@@ -107,7 +126,10 @@ async fn main() -> ExitCode {
     }
     if cli.json {
         let report = serde_json::json!({ "exit": worst, "results": details });
-        println!("{}", serde_json::to_string_pretty(&report).expect("report is valid JSON"));
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).expect("report is valid JSON")
+        );
     }
     ExitCode::from(worst)
 }
@@ -143,6 +165,7 @@ async fn process_link(
     fetcher: &Fetcher,
     link: &str,
     cli: &Cli,
+    out_dir: &std::path::Path,
 ) -> (u8, serde_json::Value) {
     let verbose = cli.verbose();
     if verbose {
@@ -162,7 +185,7 @@ async fn process_link(
     };
 
     match cli.zip {
-        Some(ZipMode::Raw) => match fetcher.fetch_zip(&meta, &cli.out).await {
+        Some(ZipMode::Raw) => match fetcher.fetch_zip(&meta, out_dir).await {
             Ok(path) => {
                 if verbose {
                     eprintln!("  saved {}", path.display());
@@ -183,34 +206,33 @@ async fn process_link(
             }
         },
         Some(ZipMode::Extract) => {
-            let tmp = match tempfile::tempdir() {
-                Ok(t) => t,
-                Err(e) => {
-                    if verbose {
-                        eprintln!("  {link}: {e}");
+            // Unzip-as-we-go: entries land in <out>/<code>/ as the bytes arrive;
+            // no temp archive. Fail-fast on network errors (finished files stay).
+            let dest = out_dir.join(&meta.code);
+            let verbose = cli.verbose();
+            let result = stream::extract_zip_stream(
+                fetcher,
+                &meta,
+                &dest,
+                Box::new(move |ev| {
+                    if !verbose {
+                        return;
                     }
-                    return (
-                        exit::INCOMPLETE,
-                        serde_json::json!({ "error": e.to_string() }),
-                    );
-                }
-            };
-            let zip_path = match fetcher.fetch_zip(&meta, tmp.path()).await {
-                Ok(p) => p,
-                Err(e) => {
-                    if verbose {
-                        eprintln!("  {link}: {e}");
+                    match ev.outcome {
+                        EntryOutcome::Extracted => eprintln!("  ok {}", ev.name),
+                        EntryOutcome::Renamed => eprintln!("  renamed {}", ev.name),
+                        EntryOutcome::Deduped => eprintln!("  deduped {}", ev.name),
+                        EntryOutcome::CrcFailed => eprintln!("  CRC-FAILED {}", ev.name),
+                        EntryOutcome::SkippedUnsafe => eprintln!("  UNSAFE {}", ev.name),
+                        EntryOutcome::Directory => {}
                     }
-                    return (
-                        fetch_error_code(&e),
-                        serde_json::json!({ "error": e.to_string() }),
-                    );
-                }
-            };
-            let dest = cli.out.join(&meta.code);
-            let joined = tokio::task::spawn_blocking(move || extract_zip(&zip_path, &dest)).await;
-            match joined {
-                Ok(Ok(r)) => {
+                }),
+                |_| {},
+            )
+            .await;
+            match result {
+                Ok(r) => {
+                    let cc = r.check_against(&meta);
                     if verbose {
                         eprintln!(
                             "  extracted {} ({} deduped, {} renamed, {} crc-failed)",
@@ -219,33 +241,49 @@ async fn process_link(
                             r.renamed,
                             r.crc_failed.len()
                         );
+                        if !r.central_directory_ok {
+                            eprintln!("  warning: central directory disagrees with the stream");
+                        }
+                        if !cc.ok() {
+                            eprintln!(
+                                "  warning: expected {} files / {} bytes, got {} / {}",
+                                cc.expected_files,
+                                cc.expected_bytes,
+                                cc.actual_files,
+                                cc.actual_bytes
+                            );
+                        }
                     }
-                    let code = if r.crc_failed.is_empty() {
-                        exit::OK
-                    } else {
-                        exit::INCOMPLETE
-                    };
-                    (
-                        code,
-                        serde_json::to_value(&r).unwrap_or(serde_json::Value::Null),
-                    )
+                    // A count/byte mismatch warns but does not fail the job.
+                    let ok = r.crc_failed.is_empty() && r.central_directory_ok;
+                    let mut detail = serde_json::to_value(&r).unwrap_or(serde_json::Value::Null);
+                    if let Some(obj) = detail.as_object_mut() {
+                        obj.insert(
+                            "count_check".into(),
+                            serde_json::to_value(cc).unwrap_or(serde_json::Value::Null),
+                        );
+                        if !cc.ok() {
+                            obj.insert(
+                                "warning".into(),
+                                serde_json::json!(format!(
+                                    "expected {} files / {} bytes, got {} / {}",
+                                    cc.expected_files,
+                                    cc.expected_bytes,
+                                    cc.actual_files,
+                                    cc.actual_bytes
+                                )),
+                            );
+                        }
+                    }
+                    (if ok { exit::OK } else { exit::INCOMPLETE }, detail)
                 }
-                Ok(Err(e)) => {
+                Err(e) => {
                     if verbose {
                         eprintln!("  {link}: {e}");
                     }
                     (
-                        exit::INCOMPLETE,
+                        zip_stream_error_code(&e),
                         serde_json::json!({ "error": e.to_string() }),
-                    )
-                }
-                Err(e) => {
-                    if verbose {
-                        eprintln!("  {link}: extract task failed: {e}");
-                    }
-                    (
-                        exit::INCOMPLETE,
-                        serde_json::json!({ "error": format!("extract task failed: {e}") }),
                     )
                 }
             }
@@ -263,7 +301,7 @@ async fn process_link(
                     );
                 }
             };
-            let dest = cli.out.join(&meta.code);
+            let dest = out_dir.join(&meta.code);
             let report = fetcher
                 .fetch_transfer_with_progress(&meta, &files, &dest, move |r| {
                     if !verbose {
@@ -329,6 +367,15 @@ fn fetch_error_code(e: &FetchError) -> u8 {
     }
 }
 
+fn zip_stream_error_code(e: &ZipStreamError) -> u8 {
+    match e {
+        ZipStreamError::Fetch(f) => fetch_error_code(f),
+        // The stream ended before the archive's end record: a cut download.
+        ZipStreamError::Extract(ExtractError::Truncated(_)) => exit::NETWORK,
+        ZipStreamError::Extract(_) => exit::INCOMPLETE,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -388,6 +435,26 @@ mod tests {
     }
 
     #[test]
+    fn zip_stream_error_codes() {
+        assert_eq!(
+            zip_stream_error_code(&ZipStreamError::Fetch(FetchError::HttpStatus(500))),
+            exit::INCOMPLETE
+        );
+        assert_eq!(
+            zip_stream_error_code(&ZipStreamError::Extract(ExtractError::Truncated(
+                "x".into()
+            ))),
+            exit::NETWORK
+        );
+        assert_eq!(
+            zip_stream_error_code(&ZipStreamError::Extract(ExtractError::UnsafePath(
+                "x".into()
+            ))),
+            exit::INCOMPLETE
+        );
+    }
+
+    #[test]
     fn zip_flag_parses() {
         let raw = Cli::parse_from(["rakuten-rs", "CODE", "--zip"]);
         assert_eq!(raw.zip, Some(ZipMode::Raw));
@@ -423,7 +490,8 @@ mod tests {
         let api = ApiClient::with_api_base(server.uri());
         let fetcher = Fetcher::new(api.clone(), FetchOptions::default());
         let cli = Cli::parse_from(["rakuten-rs", CODE, "--json"]);
-        let (code, detail) = process_link(&api, &fetcher, CODE, &cli).await;
+        let out_dir = cli.resolve_out(&Config::default());
+        let (code, detail) = process_link(&api, &fetcher, CODE, &cli, &out_dir).await;
         assert_eq!(code, exit::INVALID);
         assert!(detail["error"].as_str().unwrap().contains("invalid"));
     }
@@ -454,6 +522,189 @@ mod tests {
         let files = api.list_all_files(&meta).await.unwrap();
         assert_eq!(files.len(), 3);
         assert_eq!(files[2].path, "c.jpg");
+    }
+
+    /// A minimal server-shaped zip: stored entries, flags 0x0808 (descriptor +
+    /// UTF-8), zero CRC/sizes in the local headers, descriptors after the data,
+    /// central directory at the end.
+    fn server_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        fn crc32(data: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in data {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
+                }
+            }
+            !crc
+        }
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for &(name, data) in entries {
+            let crc = crc32(data);
+            let offset = out.len() as u32;
+            out.extend_from_slice(b"PK\x03\x04");
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0x0808u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // stored
+            out.extend_from_slice(&[0; 4]); // time + date
+            out.extend_from_slice(&[0; 12]); // crc + sizes unknown yet
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(data);
+            out.extend_from_slice(b"PK\x07\x08");
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+
+            cd.extend_from_slice(b"PK\x01\x02");
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0x0808u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&[0; 4]);
+            cd.extend_from_slice(&crc.to_le_bytes());
+            cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&[0; 8]); // extra, comment, disk, internal attrs
+            cd.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+            cd.extend_from_slice(&offset.to_le_bytes());
+            cd.extend_from_slice(name.as_bytes());
+        }
+        let cd_off = out.len() as u32;
+        out.extend_from_slice(&cd);
+        out.extend_from_slice(b"PK\x05\x06");
+        out.extend_from_slice(&[0; 4]);
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(cd.len() as u32).to_le_bytes());
+        out.extend_from_slice(&cd_off.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[tokio::test]
+    async fn zip_extract_unzips_as_it_downloads() {
+        let server = MockServer::start().await;
+        let zip = server_zip(&[("a.jpg", b"hello"), ("sub/b.jpg", b"world!")]);
+        Mock::given(method("POST"))
+            .and(path(format!("/transfer/v1/key/relay/query/{CODE}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "key": CODE, "transfer_id": "tid", "server": server.uri(),
+                "file_count": 2, "file_size": 11, "expires_at": 4_102_444_800u64
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(format!("/transfer/v1/key/search/{CODE}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(format!("/v1/link/{CODE}/download/web")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "url": format!("{}/zip", server.uri()) })),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/zip"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(zip))
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cli = Cli::parse_from([
+            "rakuten-rs",
+            CODE,
+            "--zip=extract",
+            "--out",
+            dir.path().to_str().unwrap(),
+        ]);
+        let api = ApiClient::with_api_base(server.uri());
+        let fetcher = Fetcher::new(api.clone(), FetchOptions::default());
+        let out_dir = cli.resolve_out(&Config::default());
+        assert_eq!(
+            process_link(&api, &fetcher, CODE, &cli, &out_dir).await.0,
+            exit::OK
+        );
+
+        let dest = dir.path().join(CODE);
+        assert_eq!(std::fs::read(dest.join("a.jpg")).unwrap(), b"hello");
+        assert_eq!(std::fs::read(dest.join("sub/b.jpg")).unwrap(), b"world!");
+        // No temp archive and no part files anywhere under the output dir.
+        fn walk(p: &std::path::Path, out: &mut Vec<PathBuf>) {
+            for e in std::fs::read_dir(p).unwrap().flatten() {
+                let path = e.path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else {
+                    out.push(path);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        walk(dir.path(), &mut files);
+        files.sort();
+        assert_eq!(files, [dest.join("a.jpg"), dest.join("sub/b.jpg")]);
+    }
+
+    #[tokio::test]
+    async fn zip_extract_count_mismatch_warns_but_succeeds() {
+        let server = MockServer::start().await;
+        let zip = server_zip(&[("a.jpg", b"hello"), ("sub/b.jpg", b"world!")]);
+        // relay claims 3 files but the archive holds 2 -> count mismatch.
+        Mock::given(method("POST"))
+            .and(path(format!("/transfer/v1/key/relay/query/{CODE}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "key": CODE, "transfer_id": "tid", "server": server.uri(),
+                "file_count": 3, "file_size": 11, "expires_at": 4_102_444_800u64
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(format!("/transfer/v1/key/search/{CODE}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(format!("/v1/link/{CODE}/download/web")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "url": format!("{}/zip", server.uri()) })),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/zip"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(zip))
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cli = Cli::parse_from([
+            "rakuten-rs",
+            CODE,
+            "--zip=extract",
+            "--out",
+            dir.path().to_str().unwrap(),
+        ]);
+        let api = ApiClient::with_api_base(server.uri());
+        let fetcher = Fetcher::new(api.clone(), FetchOptions::default());
+        let out_dir = cli.resolve_out(&Config::default());
+        let (code, detail) = process_link(&api, &fetcher, CODE, &cli, &out_dir).await;
+        // Warn, but still succeed.
+        assert_eq!(code, exit::OK);
+        assert_eq!(detail["extracted"], 2);
+        assert_eq!(detail["count_check"]["expected_files"], 3);
+        assert_eq!(detail["count_check"]["actual_files"], 2);
+        assert!(detail["warning"]
+            .as_str()
+            .unwrap()
+            .contains("expected 3 files"));
     }
 
     #[tokio::test]

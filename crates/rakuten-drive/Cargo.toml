@@ -12,8 +12,12 @@ futures.workspace = true
 bytes.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+toml.workspace = true
+dirs.workspace = true
 thiserror.workspace = true
 zip.workspace = true
+flate2.workspace = true
+crc32fast.workspace = true
 sha2.workspace = true
 tracing.workspace = true
 

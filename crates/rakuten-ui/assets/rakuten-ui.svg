@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="rakuten-plate" x1="12%" y1="6%" x2="88%" y2="94%">
+      <stop offset="0%" stop-color="#e5383b"/>
+      <stop offset="52%" stop-color="#bf0000"/>
+      <stop offset="100%" stop-color="#850000"/>
+    </linearGradient>
+    <linearGradient id="rakuten-tray" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#ffe5e5"/>
+    </linearGradient>
+  </defs>
+  <path d="M 64 8 C 22 8 8 22 8 64 C 8 106 22 120 64 120 C 106 120 120 106 120 64 C 120 22 106 8 64 8 Z" fill="url(#rakuten-plate)"/>
+  <path d="M 32 76 L 32 90 C 32 95.5 36.5 100 42 100 L 86 100 C 91.5 100 96 95.5 96 90 L 96 76" stroke="url(#rakuten-tray)" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 64 28 L 64 74 M 45 56 L 64 76 L 83 56" stroke="#ffffff" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

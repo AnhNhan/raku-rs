@@ -1,0 +1,168 @@
+diff -ruN /tmp/blitz-check/blitz-dom-0.3.0-beta.6/src/mutator.rs vendor/blitz-dom/src/mutator.rs
+--- a/src/mutator.rs	2006-07-24 03:21:28.000000000 +0200
++++ b/src/mutator.rs	2026-12-29 03:14:24.761325165 +0100
+@@ -1133,18 +1133,32 @@
+             self.doc.has_canvas = self.doc.compute_has_canvas();
+         }
+ 
++        // terabox-rs vendor fix: a node dropped in the batch that mounted it is still
++        // tracked here, and a wrapper that deallocates removed nodes leaves a freed
++        // SlotMap key behind — so every id is checked for liveness first, as the
++        // `autofocus` id below already is. Post-mortem: `vendor/README.md`.
+         if let Some(id) = self.title_node {
+-            let title = self.doc.nodes[id].text_content();
+-            self.doc.shell_provider.set_window_title(title);
++            if self.doc.get_node(id).is_some() {
++                let title = self.doc.nodes[id].text_content();
++                self.doc.shell_provider.set_window_title(title);
++            } else {
++                // Forget a dropped title: slab keys are reissued, and the next flush must
++                // not read whatever node inherits this one as the document title.
++                self.title_node = None;
++            }
+         }
+ 
+         // Add/Update inline stylesheets (<style> elements)
+         for id in self.style_nodes.drain() {
+-            self.doc.process_style_element(id);
++            if self.doc.get_node(id).is_some() {
++                self.doc.process_style_element(id);
++            }
+         }
+ 
+         for id in self.form_nodes.drain() {
+-            self.doc.reset_form_owner(id);
++            if self.doc.get_node(id).is_some() {
++                self.doc.reset_form_owner(id);
++            }
+         }
+ 
+         #[cfg(feature = "autofocus")]
+@@ -1646,7 +1660,10 @@
+     use blitz_traits::shell::{ColorScheme, ShellProvider, Viewport};
+ 
+     use super::{DocumentMutator, NodeId};
+-    use crate::{Attribute, BaseDocument, DocumentConfig, ElementData, NodeData, qual_name};
++    use crate::{
++        Attribute, BaseDocument, DocumentConfig, ElementData, NodeData, QualName, qual_name,
++    };
++    use markup5ever::{LocalName, ns};
+ 
+     #[test]
+     fn unresolvable_relative_urls_are_skipped() {
+@@ -3083,4 +3100,85 @@
+             },
+         );
+     }
++
++    /// The tags `DocumentMutator` tracks in `form_nodes` when it mounts an element.
++    const FORM_TAG_LOCALS: [&str; 7] = [
++        "button", "input", "select", "textarea", "fieldset", "object", "output",
++    ];
++
++    fn html_name(local: &str) -> QualName {
++        QualName::new(None, ns!(html), LocalName::from(local))
++    }
++
++    /// Regression: a form control dropped in the same mutation batch that mounted
++    /// it must not take the flush down.
++    ///
++    /// `dioxus-native-dom` deallocates the nodes Dioxus removes
++    /// (`DocumentMutator::remove_and_drop_node` — upstream Dioxus PR #5911), while
++    /// this release's `flush` drains `form_nodes` with no liveness check: the drain
++    /// reached `reset_form_owner`, which opens with `&self.nodes[node_id]` and
++    /// panicked `invalid SlotMap key used` on the freed key. Live, that is the
++    /// desktop app dying a second or two after boot on a view swap that recycled a
++    /// button in the batch that created it.
++    #[test]
++    fn form_controls_dropped_in_their_mounting_batch_survive_flush() {
++        for local in FORM_TAG_LOCALS {
++            let mut document = BaseDocument::new(DocumentConfig::default());
++            let root_id = document.root_node().id;
++            let (form_id, live_id, dropped_id) = {
++                let mut mutator = document.mutate();
++                let form_id = mutator.create_element(html_name("form"), vec![]);
++                let live_id = mutator.create_element(html_name(local), vec![]);
++                let dropped_id = mutator.create_element(html_name(local), vec![]);
++                mutator.append_children(form_id, &[live_id]);
++                mutator.append_children(root_id, &[form_id, dropped_id]);
++                mutator.remove_and_drop_node(dropped_id);
++                (form_id, live_id, dropped_id)
++            }; // <- DocumentMutator::drop, which is what runs flush
++
++            assert!(
++                document.get_node(dropped_id).is_none(),
++                "<{local}>: the batch should still have dropped the node"
++            );
++            assert_eq!(
++                document.controls_to_form.get(&live_id),
++                Some(&form_id),
++                "<{local}>: skipping the dead id must not abandon the live control"
++            );
++        }
++    }
++
++    /// Same class at `title_node`: the flush reads `nodes[id].text_content()`
++    /// unconditionally, and a re-render that recreates `<title>` in the batch that
++    /// drops the old one indexes a freed key. `document::Title` is mounted by every
++    /// view of the desktop app.
++    #[test]
++    fn a_title_dropped_in_its_mounting_batch_survives_flush() {
++        let mut document = BaseDocument::new(DocumentConfig::default());
++        let root_id = document.root_node().id;
++        let dropped_id = {
++            let mut mutator = document.mutate();
++            let id = mutator.create_element(html_name("title"), vec![]);
++            mutator.append_children(root_id, &[id]);
++            mutator.remove_and_drop_node(id);
++            id
++        };
++        assert!(document.get_node(dropped_id).is_none());
++    }
++
++    /// ... and `style_nodes`, whose drain hands each id to `process_style_element`,
++    /// which opens with `self.nodes[target_id]`.
++    #[test]
++    fn a_style_dropped_in_its_mounting_batch_survives_flush() {
++        let mut document = BaseDocument::new(DocumentConfig::default());
++        let root_id = document.root_node().id;
++        let dropped_id = {
++            let mut mutator = document.mutate();
++            let id = mutator.create_element(html_name("style"), vec![]);
++            mutator.append_children(root_id, &[id]);
++            mutator.remove_and_drop_node(id);
++            id
++        };
++        assert!(document.get_node(dropped_id).is_none());
++    }
+ }
+diff -ruN /tmp/blitz-check/blitz-dom-0.3.0-beta.6/src/node/node.rs vendor/blitz-dom/src/node/node.rs
+--- a/src/node/node.rs	2006-07-24 03:21:28.000000000 +0200
++++ b/src/node/node.rs	2026-12-29 03:14:24.805325830 +0100
+@@ -1505,6 +1505,26 @@
+             y = (p.y / scale) as f32;
+         }
+ 
++        // terabox-rs vendor fix: clip hit-testing to a scroll container's *visible* box.
++        // Upstream still hits children outside the visible box when overflow != visible,
++        // so rows scrolled out of view still win clicks in the chrome above/below the
++        // container (the toolbar and selection bar became unclickable once the list
++        // scrolled). Restrict clipping nodes to their laid-out box, in parent-relative
++        // (unscrolled) coordinates.
++        if let Some(style) = self.primary_styles() {
++            use style::values::computed::Overflow;
++            let clips = !matches!(style.clone_overflow_x(), Overflow::Visible)
++                || !matches!(style.clone_overflow_y(), Overflow::Visible);
++            if clips {
++                let px = x - self.scroll_offset().x as f32;
++                let py = y - self.scroll_offset().y as f32;
++                let sz = self.final_layout().size;
++                if px < 0.0 || px > sz.width || py < 0.0 || py > sz.height {
++                    return None;
++                }
++            }
++        }
++
+         let size = self.final_layout().size;
+         let matches_self = !(x < self.scroll_offset().x as f32
+             || x > size.width + self.scroll_offset().x as f32

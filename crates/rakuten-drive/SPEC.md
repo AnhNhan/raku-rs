@@ -18,16 +18,21 @@ Turn a share link into files on disk. Modules:
 
 - **api** (implemented) — the anonymous private-API client: resolution + URL
   minting.
-- **fetch** (implemented) — download to disk (per-file parallel, or zip save).
-- **extract** (implemented) — unzip a downloaded archive, CRC-32 verify, dedupe
-  byte-identical entries, keep+report collisions.
+- **fetch** (implemented) — download to disk (per-file parallel, zip save, or
+  zip byte streaming).
+- **extract** (implemented) — unzip a finished archive (library / test path),
+  CRC-32 verify, dedupe byte-identical entries, keep+report collisions; owns the
+  shared dedupe rules and `ExtractReport`.
+- **stream** (implemented) — unzip-as-we-go from a live download: framing
+  parser for the server zip, per-entry streaming CRC-32 + SHA-256,
+  central-directory cross-check, no temp archive.
 
 ## Boundary
 
 - No Rakuten account / login; the path is anonymous.
 - Depends on `reqwest` (rustls), `tokio`, `futures`, `serde`, `thiserror`, `zip`,
-  `sha2`; no front-end / terminal crates. Results are `Serialize` so any front-end
-  can consume them.
+  `flate2`, `crc32fast`, `sha2`; no front-end / terminal crates. Results are
+  `Serialize` so any front-end can consume them.
 - `fetch` writes under the caller's output dir, creating subdirs and rejecting
   path traversal so a malicious entry can't escape the output directory.
 
@@ -56,11 +61,19 @@ Turn a share link into files on disk. Modules:
   per-file download with per-file error isolation; serializable ok/failed report.
 - `fetch_transfer_with_progress(…, on_result)` — as above, calling `on_result` per
   completed file (for progress); `fetch_transfer` delegates with a no-op.
+- `fetch_transfer_with_events(…, on_bytes, on_result)` — as above, additionally
+  reporting streaming byte deltas (`on_bytes(delta)`, negative on retry rollback).
 - `fetch_file(meta, file, out_dir) -> PathBuf` — mint `view_url`, stream to
   `out_dir/file.path`, verify size, retry with backoff + re-mint; removes partial
   files on failure.
 - `fetch_zip(meta, out_dir) -> PathBuf` — mint `zip_url`, single-stream save as
   `out_dir/{code}.zip`.
+- `fetch_zip_with_progress(meta, out_dir, on_progress) -> PathBuf` — as above,
+  reporting `(written, content_length)` as bytes stream in.
+- `fetch_zip_chunks(meta, on_chunk)` — stream the server zip's bytes to an async
+  callback, writing no file (the transport for `stream::extract_zip_stream`).
+  Fail-fast: no retries, no size check (the server sends no `Content-Length`);
+  the callback returns `false` to stop early without error.
 - `FetchError` — `Api` / `Network` / `Io` / `SizeMismatch` / `HttpStatus` /
   `InvalidPath`.
 
@@ -74,7 +87,33 @@ Turn a share link into files on disk. Modules:
   rejects zip-slip paths.
 - `ExtractReport` — `extracted` / `deduped` / `renamed` / `crc_failed` /
   `skipped_unsafe`.
+- `ExtractReport::check_against(meta) -> CountCheck` — compares the kept tree
+  (`unique_files()` = extracted + renamed, and `bytes`) against `meta.file_count`
+  / `file_size`; `CountCheck::ok()` = files and bytes both match. Front-ends warn
+  on a mismatch (decision in `rakuten-rs-architecture`); it does not gate success.
 - `ExtractError` — `Io` / `Zip` / `UnsafePath`.
+
+## stream contract
+
+- `StreamExtractor::new(out_dir, on_entry)` / `feed(chunk)` / `finish()` —
+  incremental parser for the server zip (blocking file I/O). Stored +
+  data-descriptor entries end where a descriptor's sizes equal the bytes seen
+  and the next record signature follows; the CRC-32 is checked separately so a
+  corrupt entry is reported (`crc_failed`), not fatal to framing. Deflate
+  self-terminates; known-size entries read exactly. Entries stream into
+  `.rakuten-part-N` files (removed on any failure/drop) and are renamed into
+  place once verified, under `extract`'s dedupe rules.
+- `extract_zip_stream(fetcher, meta, out_dir, on_entry, on_bytes) ->
+  ExtractReport` — async unzip-as-we-go: a bounded channel carries chunks from
+  the fetch loop into a `spawn_blocking` extractor (backpressure keeps memory
+  at a few chunks; blocking I/O stays off the runtime). A fetch error wins over
+  the extractor's symptomatic `Truncated`; an extractor error stops the fetch.
+- `ZipStreamError` — `Fetch(FetchError)` | `Extract(ExtractError)`.
+- `EntryEvent` / `EntryOutcome` — per-entry callback as each entry completes:
+  extracted / renamed / deduped / crc-failed / skipped-unsafe / directory.
+- `ExtractReport.central_directory_ok` — the trailing central directory agrees
+  with every entry read from the stream (names, CRC-32s, sizes, count); front-ends
+  treat a disagreement as incomplete, like CRC failures.
 
 ## Decisions
 
@@ -88,9 +127,17 @@ Turn a share link into files on disk. Modules:
   registration.
 - **fetch downloads to disk** (per-file writes + size integrity + folder
   structure); `extract` handles the zip path.
-- **Zip extraction is download-then-extract**: the server zip uses data descriptors
-  + stored entries (local-header CRC/sizes are 0), so streaming unzip is
-  infeasible; extract reads the central directory from a downloaded temp file.
+- **Zip extraction is unzip-as-we-go**: the server zip uses data descriptors +
+  stored entries (local-header CRC/sizes are 0), which `zip::ZipStreamReader`
+  rejects; `stream` parses the framing itself and extracts from the live byte
+  stream — no temp archive (on Linux tmpfs a temp zip also costs RAM proportional
+  to the archive). The trailing central directory is cross-checked against every
+  entry so framing and CRCs are fully verified. `extract_zip` (seekable) remains
+  for finished archives.
+- **Streaming zip is fail-fast (no retries)**: retrying the generated stream
+  would re-extract over files already placed (collision-renamed copies could
+  duplicate). On failure, finished CRC-verified files stay and the in-flight
+  part file is removed; re-running the transfer starts over.
 
 ## Known limitation (unconfirmed)
 

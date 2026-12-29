@@ -1,11 +1,11 @@
 //! Extract a downloaded zip archive into a file tree, with CRC-32 verification
 //! and dedupe of byte-identical entries.
 //!
+//! [`extract_zip`] works on a finished archive on disk (central directory, seekable).
 //! The server-generated zip uses data descriptors + stored entries (local-header
-//! CRC/sizes are 0), so true streaming unzip is infeasible. We extract from a
-//! downloaded file via [`zip::ZipArchive`], whose central directory carries the
-//! reliable CRC/sizes. Per-file download (the `fetch` module) is the path that
-//! writes files as they arrive.
+//! CRC/sizes are 0), which `zip`'s own stream reader rejects; the sibling
+//! [`crate::stream`] module extracts that format as it downloads, with no temp archive.
+//! Both share this module's dedupe rules and [`ExtractReport`].
 
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -16,6 +16,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zip::ZipArchive;
 
+use crate::api::TransferMeta;
+
 /// Errors surfaced while extracting an archive.
 #[derive(Debug, thiserror::Error)]
 pub enum ExtractError {
@@ -25,10 +27,17 @@ pub enum ExtractError {
     Zip(#[from] zip::result::ZipError),
     #[error("unsafe path in archive: {0}")]
     UnsafePath(String),
+    #[error("malformed zip stream: {0}")]
+    Malformed(String),
+    #[error("unsupported zip feature: {0}")]
+    Unsupported(String),
+    #[error("zip stream ended early: {0}")]
+    Truncated(String),
 }
 
 /// Serializable summary of an extraction run.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ExtractReport {
     /// Files written (first occurrence of each name).
     pub extracted: usize,
@@ -40,6 +49,58 @@ pub struct ExtractReport {
     pub crc_failed: Vec<String>,
     /// Entries with unsafe paths (skipped).
     pub skipped_unsafe: Vec<String>,
+    /// Bytes of the files kept on disk (`extracted` + `renamed`).
+    pub bytes: u64,
+    /// File entries present in the archive, duplicates included.
+    pub archive_entries: usize,
+    /// The archive's central directory agrees with every entry read from the stream
+    /// (names, CRC-32s, sizes, entry count).
+    pub central_directory_ok: bool,
+}
+
+/// How the extracted tree compares with the transfer's `relay/query` totals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CountCheck {
+    pub expected_files: u64,
+    pub actual_files: u64,
+    pub expected_bytes: u64,
+    pub actual_bytes: u64,
+}
+
+impl CountCheck {
+    /// Unique files on disk equal the API's `file_count`.
+    pub fn files_match(&self) -> bool {
+        self.expected_files == self.actual_files
+    }
+
+    /// Bytes on disk equal the API's `file_size`.
+    pub fn bytes_match(&self) -> bool {
+        self.expected_bytes == self.actual_bytes
+    }
+
+    /// Both totals match: the extracted tree is complete against the transfer.
+    pub fn ok(&self) -> bool {
+        self.files_match() && self.bytes_match()
+    }
+}
+
+impl ExtractReport {
+    /// Files kept on disk: the archive's entries minus the generator's duplicate
+    /// entries (same name or whitespace-only variants with identical bytes). Differing
+    /// content under one name is kept, so it counts.
+    pub fn unique_files(&self) -> usize {
+        self.extracted + self.renamed
+    }
+
+    /// Compare against the transfer metadata.
+    pub fn check_against(&self, meta: &TransferMeta) -> CountCheck {
+        CountCheck {
+            expected_files: meta.file_count,
+            actual_files: self.unique_files() as u64,
+            expected_bytes: meta.file_size,
+            actual_bytes: self.bytes,
+        }
+    }
 }
 
 /// Extract `zip_path` into `out_dir`, verifying CRC-32 and deduping byte-identical
@@ -47,7 +108,10 @@ pub struct ExtractReport {
 pub fn extract_zip(zip_path: &Path, out_dir: &Path) -> Result<ExtractReport, ExtractError> {
     let file = File::open(zip_path)?;
     let mut archive = ZipArchive::new(file)?;
-    let mut report = ExtractReport::default();
+    let mut report = ExtractReport {
+        central_directory_ok: true,
+        ..Default::default()
+    };
     let mut seen: HashMap<String, Seen> = HashMap::new();
     fs::create_dir_all(out_dir)?;
 
@@ -61,6 +125,7 @@ pub fn extract_zip(zip_path: &Path, out_dir: &Path) -> Result<ExtractReport, Ext
             }
             continue;
         }
+        report.archive_entries += 1;
 
         let dest = match safe_join(out_dir, &name) {
             Ok(d) => d,
@@ -103,6 +168,7 @@ pub fn extract_zip(zip_path: &Path, out_dir: &Path) -> Result<ExtractReport, Ext
             }
             fs::write(&disamb, &content)?;
             report.renamed += 1;
+            report.bytes += content.len() as u64;
             continue;
         }
 
@@ -110,6 +176,7 @@ pub fn extract_zip(zip_path: &Path, out_dir: &Path) -> Result<ExtractReport, Ext
             fs::create_dir_all(parent)?;
         }
         fs::write(&dest, &content)?;
+        report.bytes += content.len() as u64;
         seen.insert(norm, Seen { hash, name, dest });
         report.extracted += 1;
     }
@@ -118,25 +185,25 @@ pub fn extract_zip(zip_path: &Path, out_dir: &Path) -> Result<ExtractReport, Ext
 }
 
 #[derive(Clone)]
-struct Seen {
-    hash: [u8; 32],
-    name: String,
-    dest: PathBuf,
+pub(crate) struct Seen {
+    pub(crate) hash: [u8; 32],
+    pub(crate) name: String,
+    pub(crate) dest: PathBuf,
 }
 
 /// Two names "match exactly or differ only by whitespace" when their
 /// whitespace-stripped forms are equal.
-fn normalize_name(name: &str) -> String {
+pub(crate) fn normalize_name(name: &str) -> String {
     name.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
-fn ws_count(name: &str) -> usize {
+pub(crate) fn ws_count(name: &str) -> usize {
     name.chars().filter(|c| c.is_whitespace()).count()
 }
 
 /// Join an archive-relative path under `out_dir`, rejecting traversal / absolute
 /// paths (zip-slip).
-fn safe_join(out_dir: &Path, rel: &str) -> Result<PathBuf, ExtractError> {
+pub(crate) fn safe_join(out_dir: &Path, rel: &str) -> Result<PathBuf, ExtractError> {
     let p = Path::new(rel);
     if rel.is_empty()
         || p.is_absolute()
@@ -153,7 +220,7 @@ fn safe_join(out_dir: &Path, rel: &str) -> Result<PathBuf, ExtractError> {
 }
 
 /// A free name like `file (1).ext` for a same-name / different-content collision.
-fn disambiguate(dest: &Path) -> PathBuf {
+pub(crate) fn disambiguate(dest: &Path) -> PathBuf {
     let parent = dest.parent().unwrap_or_else(|| Path::new(""));
     let stem = dest.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
     let ext = dest.extension().and_then(|s| s.to_str());
@@ -236,5 +303,34 @@ mod tests {
         assert_eq!(report.extracted, 1);
         assert!(out.join("ok.txt").exists());
         assert!(!dir.path().join("evil").exists());
+    }
+
+    #[test]
+    fn check_against_counts_unique_files_and_bytes() {
+        let (_dir, report) = extract(&[("a.jpg", b"hello"), ("b.jpg", b"world")]);
+        let meta = TransferMeta {
+            code: "C".into(),
+            transfer_id: "t".into(),
+            server: "s".into(),
+            file_count: 2,
+            file_size: 10,
+            expires_at: 4_102_444_800,
+            has_password: false,
+            summary: None,
+        };
+        let cc = report.check_against(&meta);
+        assert!(cc.ok() && cc.files_match() && cc.bytes_match());
+        // Missing file: count mismatch, bytes still equal.
+        let cc = report.check_against(&TransferMeta {
+            file_count: 3,
+            ..meta.clone()
+        });
+        assert!(!cc.ok() && !cc.files_match() && cc.bytes_match());
+        // Wrong byte total: bytes mismatch.
+        let cc = report.check_against(&TransferMeta {
+            file_size: 11,
+            ..meta
+        });
+        assert!(!cc.ok() && cc.files_match() && !cc.bytes_match());
     }
 }

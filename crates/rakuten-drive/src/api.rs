@@ -37,7 +37,7 @@ pub enum ApiError {
 }
 
 /// Transfer metadata returned by [`ApiClient::resolve_meta`].
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransferMeta {
     /// The share-link code (the `dl/{code}` segment).
     pub code: String,
@@ -58,7 +58,7 @@ pub struct TransferMeta {
 }
 
 /// One file in a transfer, as returned by [`ApiClient::list_files`].
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileEntry {
     /// Display path / file name within the transfer.
     pub path: String,

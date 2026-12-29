@@ -1,0 +1,50 @@
+name: rakuten-rs
+arch: "${NFPM_ARCH}"
+platform: linux
+version: "${VERSION}"
+section: net
+priority: optional
+maintainer: "rakuten-rs maintainers"
+description: |
+  Native Rust client for Rakuten Drive share links (CLI and desktop UI).
+  Unofficial client; not affiliated with Rakuten.
+homepage: https://github.com/AnhNhan/rakuten-rs
+license: "MIT OR Apache-2.0"
+
+contents:
+  - src: target/pkg/rakuten-rs
+    dst: /usr/bin/rakuten-rs
+    file_info:
+      mode: 0755
+  - src: target/pkg/rakuten-ui
+    dst: /usr/bin/rakuten-ui
+    file_info:
+      mode: 0755
+  - src: packaging/rakuten-ui.desktop
+    dst: /usr/share/applications/rakuten-ui.desktop
+    file_info:
+      mode: 0644
+  - src: crates/rakuten-ui/assets/rakuten-ui.svg
+    dst: /usr/share/icons/hicolor/scalable/apps/rakuten-ui.svg
+    file_info:
+      mode: 0644
+
+overrides:
+  deb:
+    depends:
+      - libfontconfig1
+    recommends:
+      - libwayland-client0
+      - libxkbcommon0
+      - libvulkan1
+      - libx11-6
+      - xdg-utils
+  rpm:
+    depends:
+      - fontconfig
+    recommends:
+      - wayland-client
+      - libxkbcommon
+      - vulkan-loader
+      - libX11
+      - xdg-utils

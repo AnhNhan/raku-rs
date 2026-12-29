@@ -8,5 +8,7 @@
 //! the confirmed, anonymous download mechanism.
 
 pub mod api;
+pub mod config;
 pub mod extract;
 pub mod fetch;
+pub mod stream;

@@ -2,13 +2,17 @@
 //!
 //! Per-file (default): mint a presigned URL per file and download concurrently,
 //! writing each file as it completes, verifying size, isolating per-file
-//! failures. Zip: download the server-generated archive as a single `.zip`
-//! (no unzip yet).
+//! failures. Zip: save the server-generated archive as a single `.zip`
+//! (`fetch_zip`), or stream its bytes to a consumer (`fetch_zip_chunks`) —
+//! the transport for [`crate::stream`]'s unzip-as-we-go.
 //!
-//! Unzip / dedupe / CRC-32 integrity are the deferred `extract` stage.
+//! Unzip / dedupe / CRC-32 integrity live in `extract` (finished archives)
+//! and `stream` (as bytes arrive).
 
+use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 
+use bytes::Bytes;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
@@ -51,7 +55,7 @@ impl Default for FetchOptions {
 }
 
 /// Per-file outcome in a download report.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "lowercase")]
 pub enum Outcome {
     Ok { dest: String, bytes: u64 },
@@ -59,7 +63,7 @@ pub enum Outcome {
 }
 
 /// One file's result in a [`DownloadReport`].
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileResult {
     pub path: String,
     #[serde(flatten)]
@@ -67,7 +71,7 @@ pub struct FileResult {
 }
 
 /// Serializable summary of a per-file download run.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DownloadReport {
     pub results: Vec<FileResult>,
 }
@@ -124,12 +128,31 @@ impl Fetcher {
         out_dir: &Path,
         on_result: impl Fn(&FileResult) + Send + Sync,
     ) -> DownloadReport {
+        self.fetch_transfer_with_events(meta, files, out_dir, |_| {}, on_result)
+            .await
+    }
+
+    /// Like [`fetch_transfer_with_progress`](Self::fetch_transfer_with_progress),
+    /// additionally calling `on_bytes(delta)` as chunks stream to disk (`delta`
+    /// is negative when a failed attempt is rolled back before retrying).
+    pub async fn fetch_transfer_with_events(
+        &self,
+        meta: &TransferMeta,
+        files: &[FileEntry],
+        out_dir: &Path,
+        on_bytes: impl Fn(i64) + Send + Sync,
+        on_result: impl Fn(&FileResult) + Send + Sync,
+    ) -> DownloadReport {
+        let on_bytes = &on_bytes;
         let on_result = &on_result;
         let results = futures::stream::iter(files.iter().cloned())
             .map(|file| async move {
                 let path = file.path.clone();
                 let size = file.size;
-                let result = match self.fetch_file(meta, &file, out_dir).await {
+                let result = match self
+                    .fetch_file_with_bytes(meta, &file, out_dir, on_bytes)
+                    .await
+                {
                     Ok(dest) => FileResult {
                         path,
                         outcome: Outcome::Ok {
@@ -160,13 +183,31 @@ impl Fetcher {
         file: &FileEntry,
         out_dir: &Path,
     ) -> Result<PathBuf, FetchError> {
+        self.fetch_file_with_bytes(meta, file, out_dir, &|_| {})
+            .await
+    }
+
+    async fn fetch_file_with_bytes(
+        &self,
+        meta: &TransferMeta,
+        file: &FileEntry,
+        out_dir: &Path,
+        on_bytes: &(impl Fn(i64) + Send + Sync),
+    ) -> Result<PathBuf, FetchError> {
         let dest = safe_dest(out_dir, &file.path)?;
         let mut result = Err(FetchError::HttpStatus(0));
         for attempt in 0..=self.opts.retries {
             if attempt > 0 {
                 tokio::time::sleep(backoff(attempt)).await;
             }
-            result = match self.fetch_file_once(meta, file, &dest).await {
+            let mut attempt_bytes = 0u64;
+            result = match self
+                .fetch_file_once(meta, file, &dest, |chunk_len| {
+                    attempt_bytes += chunk_len;
+                    on_bytes(chunk_len as i64);
+                })
+                .await
+            {
                 Ok(bytes) if bytes == file.size => return Ok(dest),
                 Ok(bytes) => Err(FetchError::SizeMismatch {
                     expected: file.size,
@@ -174,6 +215,9 @@ impl Fetcher {
                 }),
                 Err(e) => Err(e),
             };
+            if attempt_bytes > 0 {
+                on_bytes(-(attempt_bytes as i64));
+            }
         }
         // Don't leave a partial / wrong-size file behind on failure.
         tokio::fs::remove_file(&dest).await.ok();
@@ -185,9 +229,16 @@ impl Fetcher {
         meta: &TransferMeta,
         file: &FileEntry,
         dest: &Path,
+        mut on_chunk: impl FnMut(u64),
     ) -> Result<u64, FetchError> {
         let url = self.api.view_url(meta, file).await?;
-        download_to_file(&self.http, &url, dest).await
+        let (bytes, _) = download_to_file(&self.http, &url, dest, |chunk_len, _, _| {
+            if chunk_len > 0 {
+                on_chunk(chunk_len);
+            }
+        })
+        .await?;
+        Ok(bytes)
     }
 
     /// Download the whole transfer as a single `.zip` (no unzip yet), with retries.
@@ -196,13 +247,24 @@ impl Fetcher {
         meta: &TransferMeta,
         out_dir: &Path,
     ) -> Result<PathBuf, FetchError> {
+        self.fetch_zip_with_progress(meta, out_dir, |_, _| {}).await
+    }
+
+    /// Like [`fetch_zip`](Self::fetch_zip), calling `on_progress(written, total)`
+    /// as bytes stream in (`written` resets to `0` if a transient retry restarts).
+    pub async fn fetch_zip_with_progress(
+        &self,
+        meta: &TransferMeta,
+        out_dir: &Path,
+        on_progress: impl Fn(u64, Option<u64>) + Send + Sync,
+    ) -> Result<PathBuf, FetchError> {
         let dest = out_dir.join(format!("{}.zip", meta.code));
         let mut result = Err(FetchError::HttpStatus(0));
         for attempt in 0..=self.opts.retries {
             if attempt > 0 {
                 tokio::time::sleep(backoff(attempt)).await;
             }
-            result = match self.fetch_zip_once(meta, &dest).await {
+            result = match self.fetch_zip_once(meta, &dest, &on_progress).await {
                 Ok(()) => return Ok(dest),
                 Err(e) => Err(e),
             };
@@ -211,19 +273,58 @@ impl Fetcher {
         result
     }
 
-    async fn fetch_zip_once(&self, meta: &TransferMeta, dest: &Path) -> Result<(), FetchError> {
+    async fn fetch_zip_once(
+        &self,
+        meta: &TransferMeta,
+        dest: &Path,
+        on_progress: &(impl Fn(u64, Option<u64>) + Send + Sync),
+    ) -> Result<(), FetchError> {
         let url = self.api.zip_url(meta).await?;
-        download_to_file(&self.http, &url, dest).await?;
+        download_to_file(&self.http, &url, dest, |_, written, total| {
+            on_progress(written, total);
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Stream the server zip's bytes to `on_chunk` without writing any file —
+    /// the transport for [`crate::stream::extract_zip_stream`]'s unzip-as-we-go.
+    ///
+    /// Fail-fast: **no retries** (retrying the generated stream would re-extract
+    /// over files already placed) and no size check (the server sends no
+    /// `Content-Length`; truncation is caught by the archive's end record).
+    /// The callback returns `false` to stop streaming early without error.
+    pub async fn fetch_zip_chunks<F, Fut>(
+        &self,
+        meta: &TransferMeta,
+        mut on_chunk: F,
+    ) -> Result<(), FetchError>
+    where
+        F: FnMut(Bytes) -> Fut + Send,
+        Fut: Future<Output = bool> + Send,
+    {
+        let url = self.api.zip_url(meta).await?;
+        let mut resp = self.http.get(&url).send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(FetchError::HttpStatus(status.as_u16()));
+        }
+        while let Some(chunk) = resp.chunk().await? {
+            if !on_chunk(chunk).await {
+                break;
+            }
+        }
         Ok(())
     }
 }
 
-/// Stream a URL to a file, creating parent dirs; returns bytes written.
+/// Stream a URL to a file, creating parent dirs; returns `(bytes_written, content_length)`.
 async fn download_to_file(
     http: &reqwest::Client,
     url: &str,
     dest: &Path,
-) -> Result<u64, FetchError> {
+    mut on_progress: impl FnMut(u64, u64, Option<u64>),
+) -> Result<(u64, Option<u64>), FetchError> {
     if let Some(parent) = dest.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
@@ -232,14 +333,18 @@ async fn download_to_file(
     if !status.is_success() {
         return Err(FetchError::HttpStatus(status.as_u16()));
     }
+    let total = resp.content_length();
+    on_progress(0, 0, total);
     let mut file = tokio::fs::File::create(dest).await?;
     let mut bytes = 0u64;
     while let Some(chunk) = resp.chunk().await? {
         file.write_all(&chunk).await?;
-        bytes += chunk.len() as u64;
+        let n = chunk.len() as u64;
+        bytes += n;
+        on_progress(n, bytes, total);
     }
     file.flush().await?;
-    Ok(bytes)
+    Ok((bytes, total))
 }
 
 /// Join a transfer-relative path under `out_dir`, rejecting traversal / absolute
@@ -500,6 +605,112 @@ mod tests {
         let dest = fetcher.fetch_zip(&meta, dir.path()).await.unwrap();
         assert_eq!(dest, dir.path().join(format!("{CODE}.zip")));
         assert_eq!(tokio::fs::read(&dest).await.unwrap(), b"zipbytes");
+    }
+
+    #[tokio::test]
+    async fn fetch_zip_chunks_streams_without_writing_a_file() {
+        let server = MockServer::start().await;
+        let meta = meta_for(&server.uri());
+        mount_key_search(&server).await;
+        Mock::given(method("POST"))
+            .and(path(format!("/v1/link/{CODE}/download/web")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "url": format!("{}/zip", server.uri()) })),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/zip"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"zipbytes".to_vec()))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let fetcher = Fetcher::new(ApiClient::with_api_base(server.uri()), no_retry());
+        let mut got = Vec::new();
+        fetcher
+            .fetch_zip_chunks(&meta, |chunk| {
+                got.extend_from_slice(&chunk);
+                async { true }
+            })
+            .await
+            .unwrap();
+        assert_eq!(got, b"zipbytes");
+        // Nothing was written to disk.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn fetch_zip_chunks_fails_fast_without_retrying() {
+        let server = MockServer::start().await;
+        let meta = meta_for(&server.uri());
+        mount_key_search(&server).await;
+        Mock::given(method("POST"))
+            .and(path(format!("/v1/link/{CODE}/download/web")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "url": format!("{}/zip", server.uri()) })),
+            )
+            .mount(&server)
+            .await;
+        // expect(1): even with retries configured, the streaming path tries once.
+        Mock::given(method("GET"))
+            .and(path("/zip"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let fetcher = Fetcher::new(
+            ApiClient::with_api_base(server.uri()),
+            FetchOptions::default(),
+        );
+        let err = fetcher
+            .fetch_zip_chunks(&meta, |_| async { true })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FetchError::HttpStatus(500)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn fetch_events_roll_back_retried_bytes() {
+        use std::sync::atomic::{AtomicI64, Ordering};
+        let server = MockServer::start().await;
+        let meta = meta_for(&server.uri());
+        mount_view(&server, "a.jpg", "/dl/a.jpg").await;
+        // First attempt returns truncated 2-byte body (SizeMismatch), second returns 5 bytes.
+        Mock::given(method("GET"))
+            .and(path("/dl/a.jpg"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"hi".to_vec()))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/dl/a.jpg"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"hello".to_vec()))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let fetcher = Fetcher::new(
+            ApiClient::with_api_base(server.uri()),
+            FetchOptions {
+                retries: 1,
+                concurrency: 1,
+            },
+        );
+        let net_bytes = AtomicI64::new(0);
+        let report = fetcher
+            .fetch_transfer_with_events(
+                &meta,
+                &[file_entry("a.jpg", 5)],
+                dir.path(),
+                |delta| {
+                    net_bytes.fetch_add(delta, Ordering::Relaxed);
+                },
+                |_| {},
+            )
+            .await;
+        assert_eq!(report.succeeded(), 1);
+        assert_eq!(net_bytes.load(Ordering::Relaxed), 5);
     }
 
     #[tokio::test]

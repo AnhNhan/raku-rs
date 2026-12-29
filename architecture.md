@@ -9,7 +9,7 @@ depends-on: [rakuten-rs-goal]
 # rakuten-rs — architecture
 
 > A reusable Rust core that turns a Rakuten Drive share link into a verified,
-> deduped file tree — with a CLI as its first front-end.
+> deduped file tree — with a CLI and a minimal cross-platform desktop UI.
 
 ## Drivers
 
@@ -48,25 +48,36 @@ path. That resolves the earlier "no browser" feasibility risk.
 
 ## System shape
 
-A Cargo workspace with three crates:
+A Cargo workspace with four crates:
 
 - **`rakuten-drive` — the core library crate (exportable).** The download engine
   and public API: resolve a share link to metadata + file list, then download a
   transfer (per-file parallel or zip stream) with dedupe + integrity. Async,
   front-end-agnostic, returning plain serializable results and typed errors; no
-  CLI / terminal dependencies. Internally:
+  CLI / terminal / UI dependencies. Internally:
   - **api** — the private-API client: resolution (relay/query + list) and URL
     minting (view / download/web, the latter needing key/search first); owns the
     anonymous handshake and presigned-URL expiry.
   - **fetch** — download to disk: per-file parallel (size-verified, retried,
-    per-file isolated) or zip save as a single `.zip`.
-  - **extract** — unzip a downloaded archive (ZipArchive), CRC-32 verify, dedupe
-    byte-identical entries, keep+report collisions. Download-then-extract (the
-    server zip uses data descriptors, so true streaming is infeasible).
+    per-file isolated, streaming byte progress), zip save as a single `.zip`, or
+    the zip's bytes streamed to a consumer (fail-fast, no file).
+  - **extract** — unzip a finished archive (ZipArchive), CRC-32 verify, dedupe
+    byte-identical entries, keep+report collisions; owns the shared dedupe rules
+    and report type.
+  - **stream** — unzip-as-we-go: a framing parser for the server zip (stored /
+    deflated entries with data descriptors), streaming CRC-32 + SHA-256 per
+    entry, central-directory cross-check; `extract_zip_stream` drives it from a
+    live download with no temp archive.
 - **`rakuten-rs` — the CLI binary crate.** A thin front-end over the core: link
   intake (args / file / stdin), `--out`, `--zip[=raw|extract]`, `--concurrency`,
   `--quiet`, per-transfer subfolders, progress to stderr, distinct exit codes.
   See `rakuten-rs-cli`.
+- **`rakuten-ui` — the minimal desktop UI crate.** A cross-platform Dioxus Native
+  (Blitz / Vello) window for Linux, Windows, and macOS universal (`lipo`). Exposes
+  every CLI flag intuitively (`LINKS`, `--links-file`, `--out`,
+  `--zip[=raw|extract]`, `--concurrency`, `--quiet`), accepts the same CLI flags
+  on launch, and renders a live equivalent `rakuten-rs` command preview. See
+  `rakuten-ui-desktop`.
 - **`rakuten-mcp` — the MCP server binary crate.** A stdio MCP server (official
   `rmcp` SDK) exposing `resolve_link`, `list_files`, `download`, `job_status`.
   Downloads are background jobs (start + poll) so long transfers don't block a
@@ -74,7 +85,7 @@ A Cargo workspace with three crates:
   `rakuten-mcp-server`.
 
 The core's public API is the boundary: every front-end wraps it without
-reaching into internals, and dependencies run one way (CLI / MCP → core).
+reaching into internals, and dependencies run one way (CLI / UI / MCP → core).
 
 ## Decisions
 
@@ -86,16 +97,24 @@ reaching into internals, and dependencies run one way (CLI / MCP → core).
   reusable, and the CLI is just one front-end.
 - **Two transports, one flag.** Default **per-file**: a presigned URL per file,
   concurrent + Range, written straight to disk (no zip → none of the malformed
-  zip dupes). `--zip=extract` (verified mode): download the server zip
-  (single-stream, no Range) then extract + CRC-32 verify. Bare `--zip` saves the
-  raw `.zip`. *True streaming unzip is infeasible here* — the server zip uses data
-  descriptors (local-header CRC/sizes are 0), so extraction reads the central
-  directory from a downloaded temp file.
+  zip dupes). `--zip=extract` (verified mode): stream the server zip
+  (single-stream, no Range) and **unzip as it downloads** — no temp archive.
+  The server zip's data descriptors + stored entries defeat `zip`'s own stream
+  reader, so the core parses the framing itself (`stream`; contract in
+  `rakuten-drive-core`). Fail-fast on network errors: finished, CRC-verified
+  files stay. Bare `--zip` saves the raw `.zip`.
 - **Parallel via per-file Range.** Concurrent files and/or byte ranges, bounded by
   a concurrency flag. The zip path is single-stream by server behavior.
 - **Integrity per mode.** Per-file: verify size against the list (+ TLS); no
   server content-hash exists (ETag is multipart, key ≠ content hash). Zip mode:
   verify each entry's CRC-32.
+- **Completeness check warns, not fails.** Verified mode compares the extracted
+  tree against the transfer totals (`ExtractReport::check_against`): unique files
+  vs `file_count`, kept bytes vs `file_size`. Confirmed live that both count
+  **unique** files (the per-file list has no duplicates; the zip's byte-identical
+  duplicate entries are a generator artifact dedupe removes), so a correct
+  extraction matches. A mismatch is surfaced as a warning in every front-end but
+  does not fail the job — CRC / central-directory agreement still gate success.
 - **Dedupe identical bytes.** Collapse byte-identical entries whose names match
   exactly or differ only by whitespace; keep the cleaner name; never silently
   overwrite differing content (keep both, report). Most relevant to the zip path.

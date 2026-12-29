@@ -45,18 +45,20 @@ What the first build does:
   — no browser, no Rakuten account. Files land under `--out` (default: current
   directory), in a per-transfer subfolder.
 - **Extract as we download.** Files appear on disk as they arrive — written
-  directly in the default per-file mode. Verified mode downloads the archive then
-  extracts it automatically (the server zip's data descriptors preclude true
-  streaming). No intermediate `.zip` left to extract by hand or clean up.
+  directly in the default per-file mode, and unzipped from the live archive
+  stream in verified mode. No intermediate `.zip` left to extract by hand or
+  clean up.
 - **Dedupe identical bytes.** Collapse byte-identical duplicate entries whose
   names match exactly or differ only by extra whitespace, keeping one copy under
   the cleaner name. Same name with different content is never silently
   overwritten — both are kept and reported.
 - **Integrity.** Check each file as it lands: size against the file list in
-  per-file mode; the archive entry's CRC-32 in verified mode. Flag mismatches.
-- **Verified mode.** `--zip=extract` downloads the archive (single-stream),
-  extracts it, and verifies each file's CRC-32 — for when content checksums matter
-  more than speed. Bare `--zip` saves the raw `.zip` without extracting.
+  per-file mode; the archive entry's CRC-32 in verified mode, plus the extracted
+  tree's file count and byte total against the transfer. Flag mismatches.
+- **Verified mode.** `--zip=extract` streams the server zip (single-stream) and
+  unzips it as it downloads, verifying each file's CRC-32 — for when content
+  checksums matter more than speed. Bare `--zip` saves the raw `.zip` without
+  extracting.
 - **Batch.** Accept many links in one run — as arguments, from a file, or piped
   via stdin.
 - **Parallel.** Download files (and byte ranges) concurrently for speed.
