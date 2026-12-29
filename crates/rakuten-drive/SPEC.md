@@ -38,6 +38,8 @@ Turn a share link into files on disk. Modules:
   calls `relay/query`.
 - `list_files(meta, start_pos, end_pos) -> Vec<FileEntry>` — one **inclusive**
   page; the consumer paginates via `meta.file_count`.
+- `list_all_files(meta) -> Vec<FileEntry>` — walks `list_files` pages for the
+  whole list (shared by every front-end).
 - `view_url(meta, file) -> String` — presigned per-file URL (`view`); requires
   `os_type` + `app_version`; TTL ~3h; mint just-in-time.
 - `zip_url(meta) -> String` — server zip URL (`download/web`); registers the link

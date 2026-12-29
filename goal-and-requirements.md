@@ -60,8 +60,8 @@ What the first build does:
 - **Batch.** Accept many links in one run — as arguments, from a file, or piped
   via stdin.
 - **Parallel.** Download files (and byte ranges) concurrently for speed.
-- **Scriptable.** Non-interactive and headless, with meaningful exit codes, so it
-  runs from cron, scripts, and other tools.
+- **Scriptable.** Non-interactive and headless, with meaningful exit codes and a
+  `--json` report mode, so it runs from cron, scripts, and other tools.
 - **Clear failures.** Expired or invalid links are reported per link; one bad
   link does not stop the rest of a batch. Password-protected links are reported
   as unsupported.

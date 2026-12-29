@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, ValueEnum};
-use rakuten_drive::api::{ApiClient, ApiError, FileEntry, TransferMeta};
+use rakuten_drive::api::{ApiClient, ApiError};
 use rakuten_drive::extract::extract_zip;
 use rakuten_drive::fetch::{FetchError, FetchOptions, Fetcher, Outcome};
 
@@ -51,6 +51,18 @@ struct Cli {
     /// Silence progress output.
     #[arg(long)]
     quiet: bool,
+
+    /// Print a machine-readable JSON report to stdout (implies --quiet).
+    #[arg(long)]
+    json: bool,
+}
+
+impl Cli {
+    /// Human progress goes to stderr only when not quiet and not in JSON mode
+    /// (stdout must stay pure JSON for scripting).
+    fn verbose(&self) -> bool {
+        !self.quiet && !self.json
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
@@ -85,9 +97,17 @@ async fn main() -> ExitCode {
     );
 
     let mut worst = exit::OK;
+    let mut details = Vec::new();
     for link in &links {
-        let code = process_link(&api, &fetcher, link, &cli).await;
+        let (code, detail) = process_link(&api, &fetcher, link, &cli).await;
         worst = worst.max(code);
+        if cli.json {
+            details.push(serde_json::json!({ "link": link, "exit": code, "detail": detail }));
+        }
+    }
+    if cli.json {
+        let report = serde_json::json!({ "exit": worst, "results": details });
+        println!("{}", serde_json::to_string_pretty(&report).expect("report is valid JSON"));
     }
     ExitCode::from(worst)
 }
@@ -116,68 +136,82 @@ fn clean_lines(s: &str) -> impl Iterator<Item = String> + '_ {
         .filter(|l| !l.is_empty())
 }
 
-/// List every file of a transfer by walking pages until `file_count` is reached.
-async fn list_all(api: &ApiClient, meta: &TransferMeta) -> Result<Vec<FileEntry>, ApiError> {
-    const PAGE: u64 = 200;
-    let mut files = Vec::new();
-    let mut start: u64 = 0;
-    while (files.len() as u64) < meta.file_count {
-        let batch = api.list_files(meta, start, start + PAGE - 1).await?;
-        if batch.is_empty() {
-            break;
-        }
-        files.extend(batch);
-        start += PAGE;
-    }
-    Ok(files)
-}
-
-/// Resolve + download one link; returns its exit code.
-async fn process_link(api: &ApiClient, fetcher: &Fetcher, link: &str, cli: &Cli) -> u8 {
-    if !cli.quiet {
+/// Resolve + download one link; returns its exit code and a JSON detail object
+/// (consumed by --json).
+async fn process_link(
+    api: &ApiClient,
+    fetcher: &Fetcher,
+    link: &str,
+    cli: &Cli,
+) -> (u8, serde_json::Value) {
+    let verbose = cli.verbose();
+    if verbose {
         eprintln!("resolving {link}");
     }
     let meta = match api.resolve_meta(link).await {
         Ok(m) => m,
         Err(e) => {
-            eprintln!("  {link}: {e}");
-            return api_error_code(&e);
+            if verbose {
+                eprintln!("  {link}: {e}");
+            }
+            return (
+                api_error_code(&e),
+                serde_json::json!({ "error": e.to_string() }),
+            );
         }
     };
 
     match cli.zip {
         Some(ZipMode::Raw) => match fetcher.fetch_zip(&meta, &cli.out).await {
             Ok(path) => {
-                if !cli.quiet {
+                if verbose {
                     eprintln!("  saved {}", path.display());
                 }
-                exit::OK
+                (
+                    exit::OK,
+                    serde_json::json!({ "zip": path.display().to_string() }),
+                )
             }
             Err(e) => {
-                eprintln!("  {link}: {e}");
-                fetch_error_code(&e)
+                if verbose {
+                    eprintln!("  {link}: {e}");
+                }
+                (
+                    fetch_error_code(&e),
+                    serde_json::json!({ "error": e.to_string() }),
+                )
             }
         },
         Some(ZipMode::Extract) => {
             let tmp = match tempfile::tempdir() {
                 Ok(t) => t,
                 Err(e) => {
-                    eprintln!("  {link}: {e}");
-                    return exit::INCOMPLETE;
+                    if verbose {
+                        eprintln!("  {link}: {e}");
+                    }
+                    return (
+                        exit::INCOMPLETE,
+                        serde_json::json!({ "error": e.to_string() }),
+                    );
                 }
             };
             let zip_path = match fetcher.fetch_zip(&meta, tmp.path()).await {
                 Ok(p) => p,
                 Err(e) => {
-                    eprintln!("  {link}: {e}");
-                    return fetch_error_code(&e);
+                    if verbose {
+                        eprintln!("  {link}: {e}");
+                    }
+                    return (
+                        fetch_error_code(&e),
+                        serde_json::json!({ "error": e.to_string() }),
+                    );
                 }
             };
             let dest = cli.out.join(&meta.code);
             let joined = tokio::task::spawn_blocking(move || extract_zip(&zip_path, &dest)).await;
             match joined {
                 Ok(Ok(r)) => {
-                    if !cli.quiet {
+                    if verbose {
                         eprintln!(
                             "  extracted {} ({} deduped, {} renamed, {} crc-failed)",
                             r.extracted,
@@ -186,52 +220,90 @@ async fn process_link(api: &ApiClient, fetcher: &Fetcher, link: &str, cli: &Cli)
                             r.crc_failed.len()
                         );
                     }
-                    if r.crc_failed.is_empty() {
+                    let code = if r.crc_failed.is_empty() {
                         exit::OK
                     } else {
                         exit::INCOMPLETE
-                    }
+                    };
+                    (
+                        code,
+                        serde_json::to_value(&r).unwrap_or(serde_json::Value::Null),
+                    )
                 }
                 Ok(Err(e)) => {
-                    eprintln!("  {link}: {e}");
-                    exit::INCOMPLETE
+                    if verbose {
+                        eprintln!("  {link}: {e}");
+                    }
+                    (
+                        exit::INCOMPLETE,
+                        serde_json::json!({ "error": e.to_string() }),
+                    )
                 }
                 Err(e) => {
-                    eprintln!("  {link}: extract task failed: {e}");
-                    exit::INCOMPLETE
+                    if verbose {
+                        eprintln!("  {link}: extract task failed: {e}");
+                    }
+                    (
+                        exit::INCOMPLETE,
+                        serde_json::json!({ "error": format!("extract task failed: {e}") }),
+                    )
                 }
             }
         }
         None => {
-            let files = match list_all(api, &meta).await {
+            let files = match api.list_all_files(&meta).await {
                 Ok(f) => f,
                 Err(e) => {
-                    eprintln!("  {link}: {e}");
-                    return api_error_code(&e);
+                    if verbose {
+                        eprintln!("  {link}: {e}");
+                    }
+                    return (
+                        api_error_code(&e),
+                        serde_json::json!({ "error": e.to_string() }),
+                    );
                 }
             };
             let dest = cli.out.join(&meta.code);
-            let quiet = cli.quiet;
             let report = fetcher
                 .fetch_transfer_with_progress(&meta, &files, &dest, move |r| {
-                    if !quiet {
-                        match &r.outcome {
-                            Outcome::Ok { .. } => eprintln!("  ok {}", r.path),
-                            Outcome::Failed { error } => {
-                                eprintln!("  FAILED {}: {error}", r.path)
-                            }
+                    if !verbose {
+                        return;
+                    }
+                    match &r.outcome {
+                        Outcome::Ok { .. } => eprintln!("  ok {}", r.path),
+                        Outcome::Failed { error } => {
+                            eprintln!("  FAILED {}: {error}", r.path)
                         }
                     }
                 })
                 .await;
-            if !cli.quiet {
+            if verbose {
                 eprintln!("  {} ok, {} failed", report.succeeded(), report.failed());
             }
-            if report.failed() == 0 {
+            let failures: Vec<_> = report
+                .results
+                .iter()
+                .filter_map(|f| match &f.outcome {
+                    Outcome::Failed { error } => {
+                        Some(serde_json::json!({ "path": f.path, "error": error }))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let code = if report.failed() == 0 {
                 exit::OK
             } else {
                 exit::INCOMPLETE
-            }
+            };
+            (
+                code,
+                serde_json::json!({
+                    "succeeded": report.succeeded(),
+                    "failed": report.failed(),
+                    "out_dir": dest.display().to_string(),
+                    "failures": failures,
+                }),
+            )
         }
     }
 }
@@ -260,6 +332,7 @@ fn fetch_error_code(e: &FetchError) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rakuten_drive::api::TransferMeta;
     use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -324,6 +397,37 @@ mod tests {
         assert_eq!(none.zip, None);
     }
 
+    #[test]
+    fn json_flag_and_verbosity() {
+        let plain = Cli::parse_from(["rakuten-rs", "CODE"]);
+        assert!(plain.verbose());
+        let quiet = Cli::parse_from(["rakuten-rs", "CODE", "--quiet"]);
+        assert!(!quiet.verbose());
+        // JSON mode keeps stdout pure: human progress is suppressed.
+        let json = Cli::parse_from(["rakuten-rs", "CODE", "--json"]);
+        assert!(json.json);
+        assert!(!json.verbose());
+    }
+
+    #[tokio::test]
+    async fn process_link_reports_error_detail() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(format!("/transfer/v1/key/relay/query/{CODE}")))
+            .respond_with(
+                ResponseTemplate::new(404)
+                    .set_body_json(serde_json::json!({"error": "invalid_key"})),
+            )
+            .mount(&server)
+            .await;
+        let api = ApiClient::with_api_base(server.uri());
+        let fetcher = Fetcher::new(api.clone(), FetchOptions::default());
+        let cli = Cli::parse_from(["rakuten-rs", CODE, "--json"]);
+        let (code, detail) = process_link(&api, &fetcher, CODE, &cli).await;
+        assert_eq!(code, exit::INVALID);
+        assert!(detail["error"].as_str().unwrap().contains("invalid"));
+    }
+
     #[tokio::test]
     async fn list_all_walks_pages() {
         let server = MockServer::start().await;
@@ -347,7 +451,7 @@ mod tests {
             .mount(&server)
             .await;
         let api = ApiClient::with_api_base(server.uri());
-        let files = list_all(&api, &meta).await.unwrap();
+        let files = api.list_all_files(&meta).await.unwrap();
         assert_eq!(files.len(), 3);
         assert_eq!(files[2].path, "c.jpg");
     }
@@ -360,7 +464,7 @@ mod tests {
             .resolve_meta("https://www.rakuten-drive.com/dl/8BWAL1V1HPBJ")
             .await
             .unwrap();
-        let files = list_all(&api, &meta).await.unwrap();
+        let files = api.list_all_files(&meta).await.unwrap();
         assert_eq!(files.len() as u64, meta.file_count);
         // Download only the first two files (the full transfer is multi-GB).
         let dir = tempfile::tempdir().unwrap();

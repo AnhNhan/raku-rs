@@ -218,6 +218,23 @@ impl ApiClient {
         Ok(list.files)
     }
 
+    /// Every file of a transfer, walking [`list_files`](Self::list_files) pages
+    /// until `file_count` is reached (or a page comes back empty).
+    pub async fn list_all_files(&self, meta: &TransferMeta) -> Result<Vec<FileEntry>, ApiError> {
+        const PAGE: u64 = 200;
+        let mut files = Vec::new();
+        let mut start: u64 = 0;
+        while (files.len() as u64) < meta.file_count {
+            let batch = self.list_files(meta, start, start + PAGE - 1).await?;
+            if batch.is_empty() {
+                break;
+            }
+            files.extend(batch);
+            start += PAGE;
+        }
+        Ok(files)
+    }
+
     /// Mint the presigned download URL for one file (`view`).
     ///
     /// The URL is short-lived (~3h); mint just-in-time. Requires the file's
