@@ -547,13 +547,13 @@ fn ControlsPanel() -> Element {
 
     let mode_hint = match mode_val {
         DownloadMode::Direct => {
-            "Parallel per-file streaming straight to disk with size verification."
+            "Downloads individual files in parallel directly to disk and checks each file's size."
         }
         DownloadMode::ZipExtract => {
-            "Unzips as it downloads (no temp archive), verifies every entry's CRC-32, and dedupes Rakuten's duplicate entries."
+            "Streams the server ZIP, unzips on the fly (no temp file), verifies CRC-32 checksums, and deduplicates entries."
         }
         DownloadMode::ZipRaw => {
-            "Saves the raw server-generated .zip archive without extracting."
+            "Downloads the single server-generated .zip file as-is without extracting."
         }
     };
 
@@ -758,21 +758,21 @@ fn ControlsPanel() -> Element {
                             class: "seg",
                             class: if mode_val == DownloadMode::Direct { "active" },
                             onclick: move |_| app_m_direct.set_mode(DownloadMode::Direct),
-                            "Direct files"
+                            "Files (Fast)"
                         }
                         button {
                             id: "mode-zip-extract",
                             class: "seg",
                             class: if mode_val == DownloadMode::ZipExtract { "active" },
                             onclick: move |_| app_m_extract.set_mode(DownloadMode::ZipExtract),
-                            "Verified ZIP (extract)"
+                            "Extract ZIP (CRC-32)"
                         }
                         button {
                             id: "mode-zip-raw",
                             class: "seg",
                             class: if mode_val == DownloadMode::ZipRaw { "active" },
                             onclick: move |_| app_m_raw.set_mode(DownloadMode::ZipRaw),
-                            "Save raw ZIP"
+                            "Save .zip"
                         }
                     }
                     div { class: "field-hint", "{mode_hint}" }
@@ -1002,9 +1002,9 @@ fn JobCard(job: TransferJob) -> Element {
         .map(|m| m.code.clone())
         .unwrap_or_else(|| fmt::middle(&job.input, 24));
     let mode_tag = match job.mode {
-        DownloadMode::Direct => "direct",
-        DownloadMode::ZipExtract => "--zip=extract",
-        DownloadMode::ZipRaw => "--zip",
+        DownloadMode::Direct => "Files",
+        DownloadMode::ZipExtract => "ZIP extract",
+        DownloadMode::ZipRaw => "ZIP archive",
     };
 
     let (badge_cls, badge_text, is_spin) = match &job.stage {
@@ -1340,9 +1340,9 @@ fn HistorySection() -> Element {
                     {
                         let key = entry.id;
                         let mode_tag = match entry.mode {
-                            DownloadMode::Direct => "direct",
-                            DownloadMode::ZipExtract => "--zip=extract",
-                            DownloadMode::ZipRaw => "--zip",
+                            DownloadMode::Direct => "Files",
+                            DownloadMode::ZipExtract => "ZIP extract",
+                            DownloadMode::ZipRaw => "ZIP archive",
                         };
                         let badge_cls = entry.status.badge_class();
                         let badge_txt = entry.status.label();
