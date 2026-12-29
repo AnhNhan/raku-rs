@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/rakuten-drive", "crates/rakuten-rs"]
+members = ["crates/rakuten-drive", "crates/rakuten-mcp", "crates/rakuten-rs"]
 
 [workspace.package]
 version = "0.1.0"
@@ -34,6 +34,23 @@ sha2 = "0.10"
 # CLI + logging.
 clap = { version = "4", features = ["derive"] }
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# MCP server SDK (official). default-features off drops chrono
+# (RUSTSEC-2026-0543); transport-io is the stdio server transport.
+rmcp = {
+    version = "3",
+    default-features = false,
+    features = [
+        "base64",
+        "macros",
+        "server",
+        "client",
+        "schemars",
+        "transport-io",
+        "transport-async-rw",
+    ],
+}
 
 # Test-only: mock HTTP server for the core's unit tests.
 wiremock = "0.6"

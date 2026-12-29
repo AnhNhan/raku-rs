@@ -1,0 +1,467 @@
+//! The MCP server: share-link tools wrapping the `rakuten-drive` core.
+//!
+//! Plain async/sync helpers (`meta_json`, `files_json`, `start_download`,
+//! `job_json`) carry the logic and are unit-testable against a mock API; the
+//! `#[tool]` methods wrap them as MCP `CallToolResult`s over stdio.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use rmcp::handler::server::wrapper::Parameters;
+use rmcp::model::*;
+use rmcp::{schemars, tool, tool_handler, tool_router, ErrorData as McpError, ServerHandler};
+use serde_json::json;
+
+use rakuten_drive::api::{ApiClient, TransferMeta};
+use rakuten_drive::fetch::{FetchOptions, Fetcher, Outcome};
+use rakuten_drive::stream::{self, EntryOutcome};
+
+use crate::jobs::{JobManager, Mode};
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct LinkArgs {
+    /// Rakuten Drive share link (`https://www.rakuten-drive.com/dl/{code}`) or bare code.
+    pub link: String,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct DownloadArgs {
+    /// Rakuten Drive share link or bare code.
+    pub link: String,
+    /// Output directory (default: the server's working directory).
+    #[serde(default)]
+    pub out_dir: Option<String>,
+    /// "per-file" (default), "zip", or "zip-extract".
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// Concurrent files in per-file mode (default 8).
+    #[serde(default)]
+    pub concurrency: Option<usize>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct JobArgs {
+    /// The job id returned by `download`.
+    pub job_id: String,
+}
+
+/// MCP server state: the API client + the shared job registry.
+#[derive(Clone)]
+pub struct RakutenMcp {
+    api: ApiClient,
+    jobs: Arc<JobManager>,
+}
+
+impl RakutenMcp {
+    pub fn new() -> Self {
+        Self::with_api(ApiClient::new())
+    }
+
+    fn with_api(api: ApiClient) -> Self {
+        Self {
+            api,
+            jobs: Arc::new(JobManager::new()),
+        }
+    }
+
+    // ---- logic (mock-testable) --------------------------------------------------
+
+    async fn meta_json(&self, link: &str) -> Result<serde_json::Value, String> {
+        let meta = self
+            .api
+            .resolve_meta(link)
+            .await
+            .map_err(|e| e.to_string())?;
+        serde_json::to_value(meta).map_err(|e| e.to_string())
+    }
+
+    async fn files_json(&self, link: &str) -> Result<serde_json::Value, String> {
+        let meta = self
+            .api
+            .resolve_meta(link)
+            .await
+            .map_err(|e| e.to_string())?;
+        let files = self
+            .api
+            .list_all_files(&meta)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(json!({ "meta": meta, "files": files }))
+    }
+
+    /// Resolve now (so a bad link errors immediately), then spawn the download.
+    async fn start_download(&self, args: &DownloadArgs) -> Result<serde_json::Value, String> {
+        let mode = Mode::parse(args.mode.as_deref().unwrap_or("per-file"))?;
+        let meta = self
+            .api
+            .resolve_meta(&args.link)
+            .await
+            .map_err(|e| e.to_string())?;
+        let out_dir = PathBuf::from(args.out_dir.clone().unwrap_or_else(|| ".".into()));
+        let concurrency = args.concurrency.unwrap_or(8);
+
+        let id = self.jobs.create(&args.link, mode);
+        let jobs = self.jobs.clone();
+        let api = self.api.clone();
+        let jid = id.clone();
+        tokio::spawn(async move {
+            let result = run_job(&jobs, &jid, &api, meta, mode, out_dir, concurrency).await;
+            match result {
+                Ok(value) => jobs.complete(&jid, value),
+                Err(error) => jobs.fail(&jid, error),
+            }
+        });
+        Ok(json!({ "job_id": id, "status": "running", "mode": mode.as_str() }))
+    }
+
+    fn job_json(&self, job_id: &str) -> Result<serde_json::Value, String> {
+        let job = self
+            .jobs
+            .snapshot(job_id)
+            .ok_or_else(|| format!("unknown job {job_id:?}"))?;
+        serde_json::to_value(job).map_err(|e| e.to_string())
+    }
+}
+
+impl Default for RakutenMcp {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[tool_router]
+impl RakutenMcp {
+    #[tool(
+        description = "Resolve a Rakuten Drive share link to transfer metadata (JSON: file_count, file_size, expires_at, summary)."
+    )]
+    async fn resolve_link(
+        &self,
+        Parameters(args): Parameters<LinkArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        Ok(json_result(self.meta_json(&args.link).await))
+    }
+
+    #[tool(
+        description = "List every file in a Rakuten Drive share-link transfer (JSON: transfer metadata + path/size per file)."
+    )]
+    async fn list_files(
+        &self,
+        Parameters(args): Parameters<LinkArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        Ok(json_result(self.files_json(&args.link).await))
+    }
+
+    #[tool(
+        description = "Start downloading a Rakuten Drive transfer in the background. mode: per-file (parallel, default) | zip (save archive) | zip-extract (unzip as bytes arrive, CRC-32 verified). Returns a job_id for job_status."
+    )]
+    async fn download(
+        &self,
+        Parameters(args): Parameters<DownloadArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        Ok(json_result(self.start_download(&args).await))
+    }
+
+    #[tool(
+        description = "Poll a download job's status (JSON: running/completed/failed, progress counts, result or error)."
+    )]
+    async fn job_status(
+        &self,
+        Parameters(args): Parameters<JobArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        Ok(json_result(self.job_json(&args.job_id)))
+    }
+}
+
+fn json_result(r: Result<serde_json::Value, String>) -> CallToolResult {
+    match r {
+        Ok(v) => CallToolResult::success(vec![ContentBlock::text(v.to_string())]),
+        Err(e) => CallToolResult::error(vec![ContentBlock::text(e)]),
+    }
+}
+
+/// Drive one download job to completion, keeping the shared registry updated.
+async fn run_job(
+    jobs: &Arc<JobManager>,
+    id: &str,
+    api: &ApiClient,
+    meta: TransferMeta,
+    mode: Mode,
+    out_dir: PathBuf,
+    concurrency: usize,
+) -> Result<serde_json::Value, String> {
+    let fetcher = Fetcher::new(
+        api.clone(),
+        FetchOptions {
+            concurrency,
+            ..Default::default()
+        },
+    );
+    match mode {
+        Mode::PerFile => {
+            let files = api.list_all_files(&meta).await.map_err(|e| e.to_string())?;
+            jobs.update(id, |j| j.total = files.len());
+            let dest = out_dir.join(&meta.code);
+            let js = jobs.clone();
+            let jid = id.to_string();
+            let report = fetcher
+                .fetch_transfer_with_progress(&meta, &files, &dest, move |r| {
+                    let js = &js;
+                    js.update(&jid, |j| match r.outcome {
+                        Outcome::Ok { .. } => j.done += 1,
+                        Outcome::Failed { .. } => j.failed += 1,
+                    });
+                })
+                .await;
+            let failures: Vec<_> = report
+                .results
+                .iter()
+                .filter_map(|f| match &f.outcome {
+                    Outcome::Failed { error } => Some(json!({ "path": f.path, "error": error })),
+                    _ => None,
+                })
+                .collect();
+            Ok(json!({
+                "succeeded": report.succeeded(),
+                "failed": report.failed(),
+                "out_dir": dest.display().to_string(),
+                "failures": failures,
+            }))
+        }
+        Mode::Zip => {
+            let js = jobs.clone();
+            let jid = id.to_string();
+            let path = fetcher
+                .fetch_zip_with_progress(&meta, &out_dir, move |written, total| {
+                    let js = &js;
+                    js.update(&jid, |j| {
+                        j.bytes_done = written;
+                        if let Some(t) = total {
+                            j.total = t as usize;
+                        }
+                    });
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(json!({ "zip": path.display().to_string() }))
+        }
+        Mode::ZipExtract => {
+            let dest = out_dir.join(&meta.code);
+            let js = jobs.clone();
+            let jid = id.to_string();
+            let jb = jobs.clone();
+            let jidb = id.to_string();
+            let report = stream::extract_zip_stream(
+                &fetcher,
+                &meta,
+                &dest,
+                Box::new(move |ev| {
+                    let js = &js;
+                    js.update(&jid, |j| {
+                        j.total += 1;
+                        match ev.outcome {
+                            EntryOutcome::CrcFailed | EntryOutcome::SkippedUnsafe => j.failed += 1,
+                            EntryOutcome::Directory => {}
+                            _ => j.done += 1,
+                        }
+                    });
+                }),
+                move |bytes| {
+                    let jb = &jb;
+                    jb.update(&jidb, |j| j.bytes_done += bytes);
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            serde_json::to_value(report).map_err(|e| e.to_string())
+        }
+    }
+}
+
+#[tool_handler]
+impl ServerHandler for RakutenMcp {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::from_build_env())
+            .with_instructions(
+                "Download Rakuten Drive share links. resolve_link / list_files are \
+                 fast reads; download starts a background job (returns job_id) and \
+                 job_status polls it. No login required.",
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rmcp::{ClientHandler, ServiceExt};
+    use tokio::io::duplex;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const CODE: &str = "TESTCODE123";
+    const FUTURE: i64 = 4_102_444_800; // year 2100
+
+    #[derive(Clone)]
+    struct TestClient;
+    impl ClientHandler for TestClient {}
+
+    async fn mock_api() -> (MockServer, ApiClient) {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(format!("/transfer/v1/key/relay/query/{CODE}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "key": CODE,
+                "transfer_id": "tid",
+                "server": format!("{}/cloud/service/transfer/", server.uri()),
+                "file_count": 2,
+                "file_size": 10,
+                "expires_at": FUTURE,
+                "has_password": false,
+                "summary": "mock transfer"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/cloud/service/transfer/v1/link/{CODE}/list"
+            )))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "files": [
+                    {"path":"a.txt","name":"","size":5,"prefix":"","key":"k1","downloadable":true,"group":CODE},
+                    {"path":"b.txt","name":"","size":5,"prefix":"","key":"k2","downloadable":true,"group":CODE}
+                ]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(format!("/cloud/service/transfer/v1/link/{CODE}/view")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "url": format!("{}/dl", server.uri())
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/dl"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"hello"))
+            .mount(&server)
+            .await;
+        let api = ApiClient::with_api_base(server.uri());
+        (server, api)
+    }
+
+    fn text_of(result: &CallToolResult) -> String {
+        result
+            .content
+            .iter()
+            .filter_map(|c| match c {
+                ContentBlock::Text(t) => Some(t.text.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("")
+    }
+
+    #[tokio::test]
+    async fn meta_and_files_logic() {
+        let (_s, api) = mock_api().await;
+        let mcp = RakutenMcp::with_api(api);
+        let meta = mcp.meta_json(CODE).await.unwrap();
+        assert_eq!(meta["file_count"], 2);
+        let files = mcp.files_json(CODE).await.unwrap();
+        assert_eq!(files["files"].as_array().unwrap().len(), 2);
+        assert!(mcp.meta_json("BADCODE").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn download_job_completes() {
+        let (_s, api) = mock_api().await;
+        let mcp = RakutenMcp::with_api(api);
+        let dir = tempfile::tempdir().unwrap();
+        let start = mcp
+            .start_download(&DownloadArgs {
+                link: CODE.into(),
+                out_dir: Some(dir.path().display().to_string()),
+                mode: Some("per-file".into()),
+                concurrency: Some(2),
+            })
+            .await
+            .unwrap();
+        let job_id = start["job_id"].as_str().unwrap().to_string();
+
+        let mut snap = mcp.job_json(&job_id).unwrap();
+        for _ in 0..100 {
+            if snap["status"] != "running" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            snap = mcp.job_json(&job_id).unwrap();
+        }
+        assert_eq!(snap["status"], "completed", "job snapshot: {snap}");
+        assert_eq!(snap["result"]["succeeded"], 2);
+        assert_eq!(snap["result"]["failed"], 0);
+        assert!(dir.path().join(CODE).join("a.txt").exists());
+        assert!(dir.path().join(CODE).join("b.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn download_rejects_bad_mode_and_link() {
+        let (_s, api) = mock_api().await;
+        let mcp = RakutenMcp::with_api(api);
+        let bad_mode = DownloadArgs {
+            link: CODE.into(),
+            out_dir: None,
+            mode: Some("tar".into()),
+            concurrency: None,
+        };
+        assert!(mcp
+            .start_download(&bad_mode)
+            .await
+            .unwrap_err()
+            .contains("unknown mode"));
+        let bad_link = DownloadArgs {
+            link: "NOPE123".into(),
+            out_dir: None,
+            mode: None,
+            concurrency: None,
+        };
+        assert!(mcp.start_download(&bad_link).await.is_err());
+        assert!(mcp.job_json("job-404").is_err());
+    }
+
+    #[tokio::test]
+    async fn mcp_handshake_tools_over_duplex() {
+        // In-process MCP transcript: the real handler over an in-memory pipe.
+        let (_s, api) = mock_api().await;
+        let (client_io, server_io) = duplex(64 * 1024);
+        let server_task =
+            tokio::spawn(async move { RakutenMcp::with_api(api).serve(server_io).await });
+        let client = TestClient.serve(client_io).await.unwrap();
+
+        let tools = client.list_tools(Default::default()).await.unwrap();
+        let mut names: Vec<String> = tools.tools.iter().map(|t| t.name.to_string()).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec!["download", "job_status", "list_files", "resolve_link"]
+        );
+
+        let args = json!({ "link": CODE }).as_object().unwrap().clone();
+        let result = client
+            .call_tool(CallToolRequestParams::new("resolve_link").with_arguments(args))
+            .await
+            .unwrap();
+        assert_eq!(result.is_error, Some(false)); // success
+        let body = text_of(&result);
+        assert!(body.contains("\"file_count\":2"), "body: {body}");
+
+        let args = json!({ "link": "BADCODE" }).as_object().unwrap().clone();
+        let err = client
+            .call_tool(CallToolRequestParams::new("resolve_link").with_arguments(args))
+            .await
+            .unwrap();
+        assert_eq!(err.is_error, Some(true));
+
+        client.cancel().await.unwrap();
+        let _ = server_task.await;
+    }
+}

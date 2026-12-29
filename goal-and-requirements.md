@@ -62,6 +62,9 @@ What the first build does:
 - **Parallel.** Download files (and byte ranges) concurrently for speed.
 - **Scriptable.** Non-interactive and headless, with meaningful exit codes and a
   `--json` report mode, so it runs from cron, scripts, and other tools.
+- **Automation interface.** An MCP server (Model Context Protocol, stdio)
+  exposes the core to AI-tooling hosts: `resolve_link`, `list_files`, `download`
+  (background job), `job_status`.
 - **Clear failures.** Expired or invalid links are reported per link; one bad
   link does not stop the rest of a batch. Password-protected links are reported
   as unsupported.

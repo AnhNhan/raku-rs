@@ -48,7 +48,7 @@ path. That resolves the earlier "no browser" feasibility risk.
 
 ## System shape
 
-A Cargo workspace with two crates:
+A Cargo workspace with three crates:
 
 - **`rakuten-drive` — the core library crate (exportable).** The download engine
   and public API: resolve a share link to metadata + file list, then download a
@@ -67,9 +67,14 @@ A Cargo workspace with two crates:
   intake (args / file / stdin), `--out`, `--zip[=raw|extract]`, `--concurrency`,
   `--quiet`, per-transfer subfolders, progress to stderr, distinct exit codes.
   See `rakuten-rs-cli`.
+- **`rakuten-mcp` — the MCP server binary crate.** A stdio MCP server (official
+  `rmcp` SDK) exposing `resolve_link`, `list_files`, `download`, `job_status`.
+  Downloads are background jobs (start + poll) so long transfers don't block a
+  tool call; logic lives in plain helpers wrapped as `CallToolResult`s. See
+  `rakuten-mcp-server`.
 
-The core's public API is the boundary: the CLI wraps it without reaching into
-internals, and the dependency runs one way (CLI → core).
+The core's public API is the boundary: every front-end wraps it without
+reaching into internals, and dependencies run one way (CLI / MCP → core).
 
 ## Decisions
 
