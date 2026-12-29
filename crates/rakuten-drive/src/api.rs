@@ -1,9 +1,8 @@
 //! Private-API client for Rakuten Drive share links — the resolution half.
 //!
-//! Owns the anonymous handshake: `relay/query` (link code -> transfer metadata)
-//! and `list` (paginated file list). No authentication is required on this path.
-//! Minting the per-file / zip download URLs (`view` / `download/web`) is the fetch
-//! stage's job and lives elsewhere.
+//! Owns the anonymous handshake: `relay/query` (link code -> transfer metadata),
+//! `list` (paginated file list), and minting the per-file / zip download URLs
+//! (`view` / `download/web`). No authentication is required on this path.
 //!
 //! See `architecture.md` (spec `rakuten-rs-architecture`) for the confirmed
 //! contract.
@@ -12,6 +11,10 @@ use serde::{Deserialize, Serialize};
 
 /// Default public API host for the transfer service.
 const DEFAULT_API_BASE: &str = "https://api.rakuten-drive.com";
+
+/// Client identifiers the transfer API requires on URL-mint requests.
+const APP_VERSION: &str = "v21.11.10";
+const OS_TYPE: &str = "web";
 
 /// Errors surfaced while resolving a share link or listing its files.
 #[derive(Debug, thiserror::Error)]
@@ -91,6 +94,12 @@ struct RelayResponse {
 #[derive(Deserialize)]
 struct ListResponse {
     files: Vec<FileEntry>,
+}
+
+/// Raw URL-mint response shape (`view` / `download/web`).
+#[derive(Deserialize)]
+struct UrlResponse {
+    url: String,
 }
 
 /// Anonymous client for the Rakuten Drive transfer API.
@@ -208,6 +217,93 @@ impl ApiClient {
             .map_err(|e| ApiError::Unexpected(format!("decode list: {e}")))?;
         Ok(list.files)
     }
+
+    /// Mint the presigned download URL for one file (`view`).
+    ///
+    /// The URL is short-lived (~3h); mint just-in-time. Requires the file's
+    /// `path` and `size`.
+    pub async fn view_url(
+        &self,
+        meta: &TransferMeta,
+        file: &FileEntry,
+    ) -> Result<String, ApiError> {
+        let url = format!(
+            "{}/v1/link/{}/view",
+            meta.server.trim_end_matches('/'),
+            meta.code
+        );
+        let resp = self
+            .http
+            .post(&url)
+            .json(&serde_json::json!({
+                "path": file.path,
+                "size": file.size,
+                "user_id": serde_json::Value::Null,
+                "app_version": APP_VERSION,
+                "os_type": OS_TYPE,
+            }))
+            .send()
+            .await?;
+        parse_url(resp, "view").await
+    }
+
+    /// Mint the server-generated zip-all download URL (`download/web`).
+    ///
+    /// The zip endpoint requires the link key to be registered first via
+    /// `key/search`; without it, `download/web` returns `NO_SUCH_KEY`.
+    pub async fn zip_url(&self, meta: &TransferMeta) -> Result<String, ApiError> {
+        self.register_key(meta).await?;
+        let url = format!(
+            "{}/v1/link/{}/download/web",
+            meta.server.trim_end_matches('/'),
+            meta.code
+        );
+        let resp = self
+            .http
+            .post(&url)
+            .json(&serde_json::json!({
+                "transfer_id": meta.transfer_id,
+                "user_id": serde_json::Value::Null,
+                "app_version": APP_VERSION,
+                "os_type": OS_TYPE,
+            }))
+            .send()
+            .await?;
+        parse_url(resp, "download/web").await
+    }
+
+    /// Register the link key (`key/search`) so the zip endpoint will accept it.
+    async fn register_key(&self, meta: &TransferMeta) -> Result<(), ApiError> {
+        let url = format!(
+            "{}/transfer/v1/key/search/{}",
+            self.api_base.trim_end_matches('/'),
+            meta.code
+        );
+        let resp = self
+            .http
+            .post(&url)
+            .json(&serde_json::json!({}))
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(ApiError::Unexpected(format!("key/search status {status}")));
+        }
+        Ok(())
+    }
+}
+
+/// Decode a `{url}` mint response, mapping non-success to [`ApiError::Unexpected`].
+async fn parse_url(resp: reqwest::Response, what: &str) -> Result<String, ApiError> {
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(ApiError::Unexpected(format!("{what} status {status}")));
+    }
+    let body: UrlResponse = resp
+        .json()
+        .await
+        .map_err(|e| ApiError::Unexpected(format!("decode {what}: {e}")))?;
+    Ok(body.url)
 }
 
 /// Extract the share-link code from a full URL or a bare code.
