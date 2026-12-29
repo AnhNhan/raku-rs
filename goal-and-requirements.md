@@ -42,20 +42,21 @@ What the first build does:
 
 - **Download a share link.** Given a `rakuten-drive.com/dl/…` link, fetch every
   file and folder in the transfer to local disk, preserving the folder structure
-  — no browser, no Rakuten account. Files land in the current directory, or under
-  `--out`.
+  — no browser, no Rakuten account. Files land under `--out` (default: current
+  directory), in a per-transfer subfolder.
 - **Extract as we download.** Files appear on disk as they arrive — written
-  directly in the default per-file mode, or stream-extracted from the archive in
-  verified mode. No intermediate `.zip` left to extract by hand or clean up.
+  directly in the default per-file mode. Verified mode downloads the archive then
+  extracts it automatically (the server zip's data descriptors preclude true
+  streaming). No intermediate `.zip` left to extract by hand or clean up.
 - **Dedupe identical bytes.** Collapse byte-identical duplicate entries whose
   names match exactly or differ only by extra whitespace, keeping one copy under
   the cleaner name. Same name with different content is never silently
   overwritten — both are kept and reported.
 - **Integrity.** Check each file as it lands: size against the file list in
   per-file mode; the archive entry's CRC-32 in verified mode. Flag mismatches.
-- **Verified mode.** An optional `--zip` mode downloads the transfer as an
-  archive and verifies each file's CRC-32 — for when content checksums matter
-  more than speed (the archive downloads single-stream).
+- **Verified mode.** `--zip=extract` downloads the archive (single-stream),
+  extracts it, and verifies each file's CRC-32 — for when content checksums matter
+  more than speed. Bare `--zip` saves the raw `.zip` without extracting.
 - **Batch.** Accept many links in one run — as arguments, from a file, or piped
   via stdin.
 - **Parallel.** Download files (and byte ranges) concurrently for speed.

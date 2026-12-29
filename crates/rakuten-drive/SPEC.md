@@ -19,14 +19,15 @@ Turn a share link into files on disk. Modules:
 - **api** (implemented) — the anonymous private-API client: resolution + URL
   minting.
 - **fetch** (implemented) — download to disk (per-file parallel, or zip save).
-- **extract** (deferred) — streaming unzip, dedupe, CRC-32 integrity.
+- **extract** (implemented) — unzip a downloaded archive, CRC-32 verify, dedupe
+  byte-identical entries, keep+report collisions.
 
 ## Boundary
 
 - No Rakuten account / login; the path is anonymous.
-- Depends on `reqwest` (rustls), `tokio`, `futures`, `serde`, `thiserror`; no
-  front-end / terminal crates. Results are `Serialize` so any front-end can
-  consume them.
+- Depends on `reqwest` (rustls), `tokio`, `futures`, `serde`, `thiserror`, `zip`,
+  `sha2`; no front-end / terminal crates. Results are `Serialize` so any front-end
+  can consume them.
 - `fetch` writes under the caller's output dir, creating subdirs and rejecting
   path traversal so a malicious entry can't escape the output directory.
 
@@ -51,13 +52,27 @@ Turn a share link into files on disk. Modules:
   (default 3).
 - `fetch_transfer(meta, files, out_dir) -> DownloadReport` — bounded-concurrent
   per-file download with per-file error isolation; serializable ok/failed report.
+- `fetch_transfer_with_progress(…, on_result)` — as above, calling `on_result` per
+  completed file (for progress); `fetch_transfer` delegates with a no-op.
 - `fetch_file(meta, file, out_dir) -> PathBuf` — mint `view_url`, stream to
   `out_dir/file.path`, verify size, retry with backoff + re-mint; removes partial
   files on failure.
 - `fetch_zip(meta, out_dir) -> PathBuf` — mint `zip_url`, single-stream save as
-  `out_dir/{code}.zip` (no unzip yet).
+  `out_dir/{code}.zip`.
 - `FetchError` — `Api` / `Network` / `Io` / `SizeMismatch` / `HttpStatus` /
   `InvalidPath`.
+
+## extract contract
+
+- `extract_zip(zip_path, out_dir) -> ExtractReport` (blocking; run via
+  `spawn_blocking`). Opens the downloaded archive via `ZipArchive` (central
+  directory), verifies each entry's CRC-32 on read, dedupes byte-identical entries
+  (names equal or whitespace-variant, keeps the cleaner name), keeps both +
+  reports same-name/different-content collisions, preserves folder structure,
+  rejects zip-slip paths.
+- `ExtractReport` — `extracted` / `deduped` / `renamed` / `crc_failed` /
+  `skipped_unsafe`.
+- `ExtractError` — `Io` / `Zip` / `UnsafePath`.
 
 ## Decisions
 
@@ -70,7 +85,10 @@ Turn a share link into files on disk. Modules:
   `download/web` returns `NO_SUCH_KEY` otherwise. Per-file `view` needs no
   registration.
 - **fetch downloads to disk** (per-file writes + size integrity + folder
-  structure); the `extract` module keeps the deferred zip-processing.
+  structure); `extract` handles the zip path.
+- **Zip extraction is download-then-extract**: the server zip uses data descriptors
+  + stored entries (local-header CRC/sizes are 0), so streaming unzip is
+  infeasible; extract reads the central directory from a downloaded temp file.
 
 ## Known limitation (unconfirmed)
 
@@ -80,5 +98,4 @@ Turn a share link into files on disk. Modules:
 
 ## Deferrals
 
-- `extract`: streaming unzip, dedupe, CRC-32 integrity.
-- Per-file byte-range segmentation; batch orchestration; resume.
+- Per-file byte-range segmentation; resume.

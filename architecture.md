@@ -60,11 +60,13 @@ A Cargo workspace with two crates:
     anonymous handshake and presigned-URL expiry.
   - **fetch** — download to disk: per-file parallel (size-verified, retried,
     per-file isolated) or zip save as a single `.zip`.
-  - **extract** — zip processing: streaming unzip, dedupe, CRC-32 integrity
-    (deferred; per-file writes live in fetch).
+  - **extract** — unzip a downloaded archive (ZipArchive), CRC-32 verify, dedupe
+    byte-identical entries, keep+report collisions. Download-then-extract (the
+    server zip uses data descriptors, so true streaming is infeasible).
 - **`rakuten-rs` — the CLI binary crate.** A thin front-end over the core: link
-  intake (args / file / stdin), `--out`, `--zip`, concurrency, progress, exit
-  codes.
+  intake (args / file / stdin), `--out`, `--zip[=raw|extract]`, `--concurrency`,
+  `--quiet`, per-transfer subfolders, progress to stderr, distinct exit codes.
+  See `rakuten-rs-cli`.
 
 The core's public API is the boundary: the CLI wraps it without reaching into
 internals, and the dependency runs one way (CLI → core).
@@ -79,9 +81,11 @@ internals, and the dependency runs one way (CLI → core).
   reusable, and the CLI is just one front-end.
 - **Two transports, one flag.** Default **per-file**: a presigned URL per file,
   concurrent + Range, written straight to disk (no zip → none of the malformed
-  zip dupes). `--zip` (verified mode): stream the server zip and extract as it
-  arrives, checking CRC-32. *Streaming unzip works* — zip local headers are
-  sequential; only the zip **download** is single-stream (no Range).
+  zip dupes). `--zip=extract` (verified mode): download the server zip
+  (single-stream, no Range) then extract + CRC-32 verify. Bare `--zip` saves the
+  raw `.zip`. *True streaming unzip is infeasible here* — the server zip uses data
+  descriptors (local-header CRC/sizes are 0), so extraction reads the central
+  directory from a downloaded temp file.
 - **Parallel via per-file Range.** Concurrent files and/or byte ranges, bounded by
   a concurrency flag. The zip path is single-stream by server behavior.
 - **Integrity per mode.** Per-file: verify size against the list (+ TLS); no

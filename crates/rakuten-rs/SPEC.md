@@ -1,0 +1,56 @@
+---
+id: rakuten-rs-cli
+type: module-design
+status: active
+title: rakuten-rs CLI
+parent: rakuten-rs-architecture
+---
+
+# rakuten-rs (CLI)
+
+A thin front-end over the `rakuten-drive` core: resolve + download share links,
+report results, return meaningful exit codes. No download logic of its own.
+
+## Command contract
+
+`rakuten-rs [OPTIONS] [LINKS]…`
+
+- `LINKS` — full `…/dl/{code}` URLs or bare codes.
+- `--out <DIR>` — output directory (default `.`).
+- `--zip[=raw|extract]` — bare `--zip` saves the raw `.zip`; `--zip=extract`
+  extracts + CRC-32 verifies.
+- `--concurrency <N>` — concurrent files per transfer (default 8).
+- `--links-file <FILE>` — read links from a file (one per line).
+- `--quiet` — silence progress.
+
+## Intake
+
+Positional links + `--links-file`; if neither, read stdin (one link per line) when
+piped. No links and a TTY stdin → usage error. Dedupes preserving order.
+
+## Output layout
+
+- Per-file and `--zip=extract` → `--out/<code>/` (per-transfer subfolder, internal
+  structure preserved).
+- Raw `--zip` → `--out/<code>.zip` (a single unextracted file, no subfolder).
+
+## Behavior
+
+- Per link: `resolve_meta`; then per-file → `list_all` pages +
+  `fetch_transfer_with_progress`; raw zip → `fetch_zip`; `--zip=extract` →
+  `fetch_zip` to a temp dir + `extract_zip` to `--out/<code>`.
+- `list_all` walks `list_files` pages (200) until `file_count` is reached.
+- Batch: per-link isolation; a bad link never aborts the others; returns the max
+  exit code across links.
+- Progress: per-link + per-file on stderr; `--quiet` silences; stdout stays clean.
+
+## Exit codes
+
+`0` ok · `1` incomplete/other · `2` usage (clap) · `3` invalid link · `4` expired ·
+`5` password-protected · `6` network/API. Batch = max across links.
+
+## Boundary
+
+- Depends on the core (`rakuten-drive`) + `clap` / `tokio` / `tempfile`; no
+  download logic.
+- Wraps the core's public API; never reaches into internals.
