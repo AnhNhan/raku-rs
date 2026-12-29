@@ -111,11 +111,25 @@ impl Fetcher {
         files: &[FileEntry],
         out_dir: &Path,
     ) -> DownloadReport {
+        self.fetch_transfer_with_progress(meta, files, out_dir, |_| {})
+            .await
+    }
+
+    /// Like [`fetch_transfer`](Self::fetch_transfer), but calls `on_result` as
+    /// each file completes (for progress reporting).
+    pub async fn fetch_transfer_with_progress(
+        &self,
+        meta: &TransferMeta,
+        files: &[FileEntry],
+        out_dir: &Path,
+        on_result: impl Fn(&FileResult) + Send + Sync,
+    ) -> DownloadReport {
+        let on_result = &on_result;
         let results = futures::stream::iter(files.iter().cloned())
             .map(|file| async move {
                 let path = file.path.clone();
                 let size = file.size;
-                match self.fetch_file(meta, &file, out_dir).await {
+                let result = match self.fetch_file(meta, &file, out_dir).await {
                     Ok(dest) => FileResult {
                         path,
                         outcome: Outcome::Ok {
@@ -129,7 +143,9 @@ impl Fetcher {
                             error: e.to_string(),
                         },
                     },
-                }
+                };
+                on_result(&result);
+                result
             })
             .buffer_unordered(self.opts.concurrency.max(1))
             .collect::<Vec<_>>()
