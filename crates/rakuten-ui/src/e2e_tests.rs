@@ -29,6 +29,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 use zip::write::SimpleFileOptions;
 use zip::ZipWriter;
 
+use crate::history;
 use crate::prefs::{self, DownloadMode};
 use crate::state::App;
 use crate::{parse_startup_args, use_app_state, AppShell, BootConfig, StartupArgs};
@@ -50,6 +51,7 @@ struct Harness {
 impl Drop for Harness {
     fn drop(&mut self) {
         prefs::set_test_path(None);
+        history::set_test_path(None);
     }
 }
 
@@ -57,6 +59,7 @@ impl Harness {
     fn new(api_base: String, args: StartupArgs) -> Self {
         let tmp = tempfile::tempdir().expect("tempdir");
         prefs::set_test_path(Some(tmp.path().join("ui.toml")));
+        history::set_test_path(Some(tmp.path().join("history.json")));
 
         let app_cell: Rc<RefCell<Option<App>>> = Rc::new(RefCell::new(None));
         let app_cb = Rc::clone(&app_cell);
@@ -606,4 +609,64 @@ async fn verified_zip_count_mismatch_warns_but_stays_done() {
         std::fs::read(out.path().join(format!("{code}/a.jpg"))).unwrap(),
         b"hello"
     );
+}
+
+#[tokio::test]
+async fn out_dir_reset_reverts_to_default_and_clears_pref() {
+    let server = MockServer::start().await;
+    let mut h = Harness::new(server.uri(), StartupArgs::default());
+
+    let default_out = h.app().default_out_dir.clone();
+    assert!(!*h.app().out_dir_user_set.peek());
+
+    h.app().set_out_dir("/tmp/custom-rakuten-out".into());
+    h.pump();
+    assert_eq!(h.app().out_dir.peek().as_str(), "/tmp/custom-rakuten-out");
+    assert!(*h.app().out_dir_user_set.peek());
+    assert_eq!(
+        prefs::load().out_dir.as_deref(),
+        Some("/tmp/custom-rakuten-out")
+    );
+
+    h.click_button("Reset");
+    assert_eq!(h.app().out_dir.peek().as_str(), default_out);
+    assert!(!*h.app().out_dir_user_set.peek());
+    assert_eq!(prefs::load().out_dir, None);
+}
+
+#[tokio::test]
+async fn failed_job_can_be_retried_and_records_history() {
+    let server = MockServer::start().await;
+    let code = "RETRYCODE99";
+    Mock::given(method("POST"))
+        .and(path(format!("/transfer/v1/key/relay/query/{code}")))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({"error": "invalid_key"})))
+        .mount(&server)
+        .await;
+
+    let mut h = Harness::new(server.uri(), StartupArgs::default());
+    h.set_input("#links-input", code);
+    h.click_button("Download");
+
+    h.wait_text("Invalid link (exit 3)").await;
+    // Recorded in persisted history and exposed as a collapsible History section.
+    assert_eq!(h.app().history.peek().len(), 1);
+    assert_eq!(history::load().len(), 1);
+    assert!(h.text().contains("History (1)"));
+
+    // Retry button is present on the failed card and re-runs the job.
+    h.click_button("Retry");
+    h.wait_text("History (2)").await;
+    assert_eq!(h.app().history.peek().len(), 2);
+
+    // Expanding History reveals per-entry Remove; removing an entry updates state and disk.
+    h.app().history_open.set(true);
+    h.pump();
+    let _remove_btn = h.find_button("Remove");
+    let first_id = h.app().history.peek()[0].id;
+    h.app().remove_history_entry(first_id);
+    h.pump();
+    assert_eq!(h.app().history.peek().len(), 1);
+    assert_eq!(history::load().len(), 1);
+    assert!(h.text().contains("History (1)"));
 }

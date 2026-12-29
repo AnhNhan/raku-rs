@@ -7,6 +7,7 @@
 #![cfg_attr(all(not(test), target_os = "windows"), windows_subsystem = "windows")]
 
 mod fmt;
+mod history;
 mod icon;
 mod instance;
 mod platform;
@@ -23,6 +24,10 @@ use std::sync::Arc;
 use base64::Engine;
 use clap::{Parser, ValueEnum};
 use dioxus_native::prelude::*;
+use dioxus_native::use_window_event;
+use dioxus_native::winit::data_transfer::TypeHint;
+use dioxus_native::winit::event::WindowEvent;
+use dioxus_native::winit::event_loop::DndAction;
 use rakuten_drive::api::ApiClient;
 use rakuten_drive::config::{Config, Paths};
 use rakuten_drive::fetch::Outcome;
@@ -241,6 +246,11 @@ pub(crate) fn use_app_state(boot: BootConfig) -> App {
         }
     }
 
+    let default_out_resolved = boot
+        .default_out_dir
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| platform::default_out_dir().display().to_string());
     let init_out_user_set = saved.out_dir.is_some();
     let init_out = boot
         .args
@@ -248,12 +258,7 @@ pub(crate) fn use_app_state(boot: BootConfig) -> App {
         .as_ref()
         .map(|p| p.display().to_string())
         .or(saved.out_dir)
-        .or_else(|| {
-            boot.default_out_dir
-                .as_ref()
-                .map(|p| p.display().to_string())
-        })
-        .unwrap_or_else(|| platform::default_out_dir().display().to_string());
+        .unwrap_or_else(|| default_out_resolved.clone());
 
     let init_mode = match boot.args.zip {
         Some(CliZipMode::Raw) => DownloadMode::ZipRaw,
@@ -266,8 +271,10 @@ pub(crate) fn use_app_state(boot: BootConfig) -> App {
         .concurrency
         .unwrap_or(saved.concurrency)
         .clamp(1, 64);
+    let init_max_transfers = saved.max_concurrent_transfers.clamp(1, 8);
     let init_quiet = if boot.args.quiet { true } else { saved.quiet };
     let init_scale = saved.scale.unwrap_or_else(|| prefs::default_scale(hidpi));
+    let init_history = history::load();
 
     // All signals must be created in the component body (never inside `use_hook`).
     let links_text = use_signal(move || init_links);
@@ -275,35 +282,46 @@ pub(crate) fn use_app_state(boot: BootConfig) -> App {
     let out_dir_user_set = use_signal(move || init_out_user_set);
     let mode = use_signal(move || init_mode);
     let concurrency = use_signal(move || init_conc);
+    let max_concurrent_transfers = use_signal(move || init_max_transfers);
     let quiet = use_signal(move || init_quiet);
     let scale = use_signal(move || init_scale);
     let jobs = use_signal(Vec::<TransferJob>::new);
+    let history_sig = use_signal(move || init_history);
+    let history_open = use_signal(|| false);
     let busy = use_signal(|| None::<BusyMode>);
     let toasts = use_signal(Vec::<state::Toast>::new);
 
     let startup_warning = boot.startup_warning.clone();
+    let window_ctx = try_consume_context::<Arc<dyn dioxus_native::winit::window::Window>>();
     let app = use_hook(move || {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let app = App {
             api: boot.api.clone(),
+            default_out_dir: default_out_resolved,
             links_text,
             out_dir,
             out_dir_user_set,
             mode,
             concurrency,
+            max_concurrent_transfers,
             quiet,
             scale,
             jobs,
+            history: history_sig,
+            history_open,
             busy,
             toasts,
             tx,
-            cancel_tx: Arc::new(std::sync::Mutex::new(None)),
+            queue: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+            running: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         };
         state::spawn_drain(app.clone(), rx);
         #[cfg(not(test))]
         if let Some(incoming) = instance::take_incoming() {
-            state::spawn_handoff(app.clone(), incoming);
+            state::spawn_handoff(app.clone(), incoming, window_ctx);
         }
+        #[cfg(test)]
+        let _ = window_ctx;
         if let Some(warn) = startup_warning {
             app.toast(
                 ToastKind::Error,
@@ -356,6 +374,8 @@ pub(crate) fn AppShell(include_fonts: bool) -> Element {
 
     let mut app_dec = app.clone();
     let mut app_inc = app.clone();
+    let has_window =
+        try_consume_context::<Arc<dyn dioxus_native::winit::window::Window>>().is_some();
 
     rsx! {
         style { {css.as_str()} }
@@ -388,9 +408,111 @@ pub(crate) fn AppShell(include_fonts: bool) -> Element {
             div { class: "workspace",
                 ControlsPanel {}
                 JobsSection {}
+                HistorySection {}
+            }
+            if has_window {
+                WindowDropHandler {}
             }
             Toasts {}
         }
+    }
+}
+
+#[component]
+fn WindowDropHandler() -> Element {
+    let app = use_context::<App>();
+    use_window_event(move |event, event_loop| match event {
+        WindowEvent::DragEntered { id, .. } => {
+            if let Ok(dt) = event_loop.data_transfer(*id) {
+                if dt.has_type(&TypeHint::UriList) {
+                    let _ = event_loop.set_valid_dnd_actions(*id, &[DndAction::Copy]);
+                }
+            }
+        }
+        WindowEvent::DragDropped { id, .. } => {
+            let _ = event_loop.fetch_data_transfer(*id, &TypeHint::UriList);
+        }
+        WindowEvent::DataTransferReceived { value, .. } => {
+            let Ok(uris) = value.try_as_uris() else {
+                return;
+            };
+            for uri in uris {
+                let Some(path) = file_uri_to_path(&uri) else {
+                    continue;
+                };
+                // Only load dropped regular files; ignore directories so dropping a folder
+                // never silently changes the output directory.
+                if !path.is_file() {
+                    continue;
+                }
+                match std::fs::read_to_string(&path) {
+                    Ok(text) => {
+                        let added = fmt::parse_links(&text).len();
+                        if added == 0 {
+                            app.toast(
+                                ToastKind::Info,
+                                "No links found in dropped file",
+                                Some(path.display().to_string()),
+                            );
+                            continue;
+                        }
+                        let merged = fmt::merge_links_text(&app.links_text.peek(), &text);
+                        let mut sig = app.links_text;
+                        sig.set(merged);
+                        app.toast(
+                            ToastKind::Ok,
+                            format!("Loaded {added} link(s)"),
+                            Some(path.display().to_string()),
+                        );
+                    }
+                    Err(e) => {
+                        app.toast(
+                            ToastKind::Error,
+                            "Couldn't read dropped file",
+                            Some(format!("{}: {e}", path.display())),
+                        );
+                    }
+                }
+            }
+        }
+        _ => {}
+    });
+    rsx! {}
+}
+
+/// Convert a `file://` URI (from OS drag-and-drop) to a local `PathBuf`.
+fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
+    let rest = uri.trim().strip_prefix("file://")?;
+    let raw_path = rest.strip_prefix("localhost").unwrap_or(rest);
+    if !raw_path.starts_with('/') {
+        return None;
+    }
+    let bytes = raw_path.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                decoded.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    let s = String::from_utf8(decoded).ok()?;
+    #[cfg(windows)]
+    let s = s.strip_prefix('/').unwrap_or(&s).to_string();
+    Some(PathBuf::from(s))
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -405,8 +527,10 @@ fn ControlsPanel() -> Element {
     let parsed_links = fmt::parse_links(&raw_links);
     let link_count = parsed_links.len();
     let out_val = app.out_dir.read().clone();
+    let out_user_set = *app.out_dir_user_set.read();
     let mode_val = *app.mode.read();
     let conc_val = *app.concurrency.read();
+    let max_transfers_val = *app.max_concurrent_transfers.read();
     let quiet_val = *app.quiet.read();
     let busy_mode = *app.busy.read();
     let is_busy = busy_mode.is_some();
@@ -440,22 +564,29 @@ fn ControlsPanel() -> Element {
     let mut app_out_edit = app.clone();
     let app_browse = app.clone();
     let app_open_out = app.clone();
+    let mut app_reset_out = app.clone();
     let mut app_m_direct = app.clone();
     let mut app_m_extract = app.clone();
     let mut app_m_raw = app.clone();
     let mut app_c_dec = app.clone();
     let mut app_c_inc = app.clone();
+    let mut app_mt_dec = app.clone();
+    let mut app_mt_inc = app.clone();
     let mut app_quiet = app.clone();
     let mut app_dl = app.clone();
     let mut app_inspect = app.clone();
-    let app_cancel = app.clone();
+    let mut app_cancel = app.clone();
     let mut app_enter = app.clone();
 
     let dl_busy = busy_mode == Some(BusyMode::Downloading);
     let inspect_busy = busy_mode == Some(BusyMode::Inspecting);
 
-    let dl_label = if dl_busy {
-        "Downloading…".to_string()
+    let dl_label = if is_busy {
+        if link_count > 1 {
+            format!("Queue {link_count} links")
+        } else {
+            "Queue link".to_string()
+        }
     } else if link_count > 1 {
         format!("Download {link_count} links")
     } else {
@@ -602,6 +733,14 @@ fn ControlsPanel() -> Element {
                         },
                         "Open"
                     }
+                    if out_user_set {
+                        Btn {
+                            kind: BtnKind::Ghost,
+                            icon: Some("retry"),
+                            onclick: move |_| app_reset_out.reset_out_dir(),
+                            "Reset"
+                        }
+                    }
                 }
                 div { class: "field-hint", "{layout_hint}" }
             }
@@ -695,6 +834,32 @@ fn ControlsPanel() -> Element {
 
                 div { class: "flag-col",
                     div { class: "field-head",
+                        span { class: "field-label", "Max Transfers" }
+                    }
+                    div { class: "row-inline",
+                        div { class: "stepper",
+                            button {
+                                id: "max-transfers-dec",
+                                class: "step-btn",
+                                disabled: max_transfers_val <= 1,
+                                onclick: move |_| app_mt_dec.set_max_concurrent_transfers(max_transfers_val.saturating_sub(1)),
+                                "−"
+                            }
+                            span { class: "step-val", "{max_transfers_val}" }
+                            button {
+                                id: "max-transfers-inc",
+                                class: "step-btn",
+                                disabled: max_transfers_val >= 8,
+                                onclick: move |_| app_mt_inc.set_max_concurrent_transfers(max_transfers_val + 1),
+                                "+"
+                            }
+                        }
+                    }
+                    div { class: "field-hint", "Concurrent transfers in queue" }
+                }
+
+                div { class: "flag-col",
+                    div { class: "field-head",
                         span { class: "field-label", "Verbosity" }
                         span { class: "flag-pill", "--quiet" }
                     }
@@ -720,14 +885,14 @@ fn ControlsPanel() -> Element {
                 Btn {
                     kind: BtnKind::Primary,
                     icon: Some("download"),
-                    disabled: link_count == 0 || (is_busy && !dl_busy),
+                    disabled: link_count == 0,
                     busy: dl_busy,
                     onclick: move |_| app_dl.start_batch(false),
                     "{dl_label}"
                 }
                 Btn {
                     icon: Some("eye"),
-                    disabled: link_count == 0 || (is_busy && !inspect_busy),
+                    disabled: link_count == 0,
                     busy: inspect_busy,
                     onclick: move |_| app_inspect.start_batch(true),
                     "{inspect_label}"
@@ -737,7 +902,7 @@ fn ControlsPanel() -> Element {
                         kind: BtnKind::Danger,
                         icon: Some("x"),
                         onclick: move |_| app_cancel.cancel_active(),
-                        "Cancel"
+                        "Cancel all"
                     }
                 }
                 div { class: "cli-preview",
@@ -829,7 +994,6 @@ fn JobsSection() -> Element {
 #[component]
 fn JobCard(job: TransferJob) -> Element {
     let app = use_context::<App>();
-    let is_app_busy = app.busy.read().is_some();
     let id = job.id;
     let title = job.display_title();
     let code_label = job
@@ -968,9 +1132,16 @@ fn JobCard(job: TransferJob) -> Element {
     let mut app_toggle = app.clone();
     let app_open = app.clone();
     let mut app_dl_card = app.clone();
+    let mut app_retry_card = app.clone();
+    let mut app_cancel_card = app.clone();
     let dest_for_open = job.dest_path.clone();
     let input_for_dl = job.input.clone();
     let is_inspected = matches!(job.stage, JobStage::Inspected);
+    let is_active = job.stage.is_active();
+    let is_retryable = matches!(
+        job.stage,
+        JobStage::Failed { .. } | JobStage::Incomplete { .. } | JobStage::Cancelled
+    );
 
     rsx! {
         div { class: "job-card",
@@ -992,11 +1163,27 @@ fn JobCard(job: TransferJob) -> Element {
                             small: true,
                             kind: BtnKind::Primary,
                             icon: Some("download"),
-                            disabled: is_app_busy,
                             onclick: move |_| {
                                 app_dl_card.download_links(vec![input_for_dl.clone()], false);
                             },
                             "Download"
+                        }
+                    }
+                    if is_retryable {
+                        Btn {
+                            small: true,
+                            icon: Some("retry"),
+                            onclick: move |_| app_retry_card.retry_job(id),
+                            "Retry"
+                        }
+                    }
+                    if is_active {
+                        Btn {
+                            small: true,
+                            kind: BtnKind::Danger,
+                            icon: Some("x"),
+                            onclick: move |_| app_cancel_card.cancel_job(id),
+                            "Cancel"
                         }
                     }
                     if let Some(dest) = dest_for_open {
@@ -1105,6 +1292,116 @@ fn JobCard(job: TransferJob) -> Element {
                                 span { class: "file-status-fail", "CRC" }
                                 span { class: "file-path", "{bad}" }
                                 span { class: "file-err", "CRC-32 mismatch" }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn HistorySection() -> Element {
+    let app = use_context::<App>();
+    let entries = app.history.read().clone();
+    if entries.is_empty() {
+        return rsx! {};
+    }
+
+    let count = entries.len();
+    let open = *app.history_open.read();
+    let mut open_sig = app.history_open;
+    let mut app_clear = app.clone();
+
+    rsx! {
+        div { class: "section-head",
+            Btn {
+                small: true,
+                kind: BtnKind::Ghost,
+                icon: Some(if open { "chevron-down" } else { "chevron-right" }),
+                onclick: move |_| open_sig.set(!open),
+                "History ({count})"
+            }
+            div { class: "section-rule" }
+            if open {
+                Btn {
+                    small: true,
+                    kind: BtnKind::Ghost,
+                    icon: Some("trash"),
+                    onclick: move |_| app_clear.clear_history(),
+                    "Clear history"
+                }
+            }
+        }
+        if open {
+            div { class: "jobs-list",
+                for entry in entries {
+                    {
+                        let key = entry.id;
+                        let mode_tag = match entry.mode {
+                            DownloadMode::Direct => "direct",
+                            DownloadMode::ZipExtract => "--zip=extract",
+                            DownloadMode::ZipRaw => "--zip",
+                        };
+                        let badge_cls = entry.status.badge_class();
+                        let badge_txt = entry.status.label();
+                        let meta_line = if entry.file_count > 0 {
+                            format!("{} files  ·  {}", entry.file_count, fmt::bytes(entry.file_size))
+                        } else {
+                            entry.out_dir.display().to_string()
+                        };
+                        let dest_opt = entry.dest_path.clone();
+                        let entry_for_retry = entry.clone();
+                        let app_open = app.clone();
+                        let mut app_retry = app.clone();
+                        let mut app_remove = app.clone();
+                        rsx! {
+                            div { class: "job-card", key: "hist-{key}",
+                                div { class: "job-top",
+                                    span { class: "job-title", "{entry.title}" }
+                                    if entry.code != entry.title {
+                                        span { class: "job-code", "{entry.code}" }
+                                    }
+                                    span { class: "flag-pill", "{mode_tag}" }
+                                    div { class: "job-actions",
+                                        span { class: "badge {badge_cls}", "{badge_txt}" }
+                                        Btn {
+                                            small: true,
+                                            icon: Some("retry"),
+                                            onclick: move |_| app_retry.retry_history_entry(entry_for_retry.clone()),
+                                            "Re-download"
+                                        }
+                                        if let Some(dest) = dest_opt {
+                                            Btn {
+                                                small: true,
+                                                icon: Some("open-folder"),
+                                                onclick: move |_| {
+                                                    if let Err(e) = platform::open_in_file_manager(&dest) {
+                                                        app_open.toast(ToastKind::Error, "Couldn't open destination", Some(e));
+                                                    }
+                                                },
+                                                "Open"
+                                            }
+                                        }
+                                        Btn {
+                                            small: true,
+                                            kind: BtnKind::Ghost,
+                                            icon: Some("x"),
+                                            onclick: move |_| app_remove.remove_history_entry(key),
+                                            "Remove"
+                                        }
+                                    }
+                                }
+                                div { class: "job-meta",
+                                    span { class: "job-meta-left", "{meta_line}" }
+                                }
+                                if let Some(ref detail) = entry.detail {
+                                    div { class: "job-error",
+                                        Icon { name: "alert", size: 14 }
+                                        span { "{detail}" }
+                                    }
+                                }
                             }
                         }
                     }

@@ -56,6 +56,7 @@ pub fn Icon(name: &'static str, #[props(default = 16)] size: u32) -> Element {
             "M10 11v6",
             "M14 11v6",
         ],
+        "retry" => &["M1 4v6h6", "M3.51 15a9 9 0 1 0 2.13-9.36L1 10"],
         _ => &["M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z"],
     };
     rsx! {

@@ -20,6 +20,7 @@ use rakuten_drive::stream::{self, EntryOutcome, ZipStreamError};
 use tokio::sync::{mpsc, watch};
 
 use crate::fmt;
+use crate::history::{self, HistoryEntry, HistoryStatus};
 use crate::prefs::{self, DownloadMode, Prefs};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -134,6 +135,9 @@ pub struct TransferJob {
     pub id: u64,
     pub input: String,
     pub mode: DownloadMode,
+    pub out_dir: PathBuf,
+    pub concurrency: usize,
+    pub inspect_only: bool,
     pub stage: JobStage,
     pub meta: Option<TransferMeta>,
     pub files: Vec<FileEntry>,
@@ -245,9 +249,21 @@ pub enum UiEvent {
         dest: Option<PathBuf>,
         extract: Option<ExtractReport>,
     },
-    BatchDone {
-        inspect_only: bool,
-    },
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingJob {
+    pub id: u64,
+    pub input: String,
+    pub out_dir: PathBuf,
+    pub mode: DownloadMode,
+    pub concurrency: usize,
+    pub inspect_only: bool,
+}
+
+pub struct RunningJob {
+    pub cancel_tx: watch::Sender<bool>,
+    pub inspect_only: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -259,6 +275,7 @@ pub enum BusyMode {
 #[derive(Clone)]
 pub struct App {
     pub api: ApiClient,
+    pub default_out_dir: String,
     pub links_text: Signal<String>,
     pub out_dir: Signal<String>,
     /// True once `out_dir` was loaded from `ui.toml` or explicitly edited by the user.
@@ -266,13 +283,17 @@ pub struct App {
     pub out_dir_user_set: Signal<bool>,
     pub mode: Signal<DownloadMode>,
     pub concurrency: Signal<usize>,
+    pub max_concurrent_transfers: Signal<usize>,
     pub quiet: Signal<bool>,
     pub scale: Signal<f32>,
     pub jobs: Signal<Vec<TransferJob>>,
+    pub history: Signal<Vec<HistoryEntry>>,
+    pub history_open: Signal<bool>,
     pub busy: Signal<Option<BusyMode>>,
     pub toasts: Signal<Vec<Toast>>,
     pub tx: mpsc::UnboundedSender<UiEvent>,
-    pub cancel_tx: Arc<Mutex<Option<watch::Sender<bool>>>>,
+    pub queue: Arc<Mutex<VecDeque<PendingJob>>>,
+    pub running: Arc<Mutex<HashMap<u64, RunningJob>>>,
 }
 
 impl App {
@@ -286,6 +307,7 @@ impl App {
             },
             mode: *self.mode.peek(),
             concurrency: *self.concurrency.peek(),
+            max_concurrent_transfers: *self.max_concurrent_transfers.peek(),
             quiet: *self.quiet.peek(),
         };
         prefs::save(&p);
@@ -301,6 +323,12 @@ impl App {
         self.persist_prefs();
     }
 
+    pub fn set_max_concurrent_transfers(&mut self, n: usize) {
+        self.max_concurrent_transfers.set(n.clamp(1, 8));
+        self.persist_prefs();
+        self.pump_queue();
+    }
+
     pub fn set_quiet(&mut self, q: bool) {
         self.quiet.set(q);
         self.persist_prefs();
@@ -309,6 +337,12 @@ impl App {
     pub fn set_out_dir(&mut self, dir: String) {
         self.out_dir.set(dir);
         self.out_dir_user_set.set(true);
+        self.persist_prefs();
+    }
+
+    pub fn reset_out_dir(&mut self) {
+        self.out_dir.set(self.default_out_dir.clone());
+        self.out_dir_user_set.set(false);
         self.persist_prefs();
     }
 
@@ -408,17 +442,120 @@ impl App {
         self.jobs.write().retain(|j| j.stage.is_active());
     }
 
-    pub fn cancel_active(&self) {
-        if let Some(tx) = self.cancel_tx.lock().expect("cancel lock").as_ref() {
-            let _ = tx.send(true);
+    pub fn clear_history(&mut self) {
+        self.history.write().clear();
+        history::save(&[]);
+    }
+
+    pub fn remove_history_entry(&mut self, id: u64) {
+        let mut hist = self.history.write();
+        hist.retain(|e| e.id != id);
+        history::save(&hist);
+    }
+
+    pub fn cancel_job(&mut self, id: u64) {
+        // Cancel if currently running.
+        if let Some(running) = self.running.lock().expect("running lock").get(&id) {
+            let _ = running.cancel_tx.send(true);
+            return;
+        }
+        // Otherwise remove from pending queue and mark Cancelled immediately.
+        let removed = {
+            let mut q = self.queue.lock().expect("queue lock");
+            let before = q.len();
+            q.retain(|p| p.id != id);
+            q.len() != before
+        };
+        if removed {
+            let _ = self.tx.send(UiEvent::Finished {
+                id,
+                stage: JobStage::Cancelled,
+                dest: None,
+                extract: None,
+            });
         }
     }
 
-    /// Start downloading a single link directly (e.g. from an `Inspected` card's Download button).
-    pub fn download_links(&mut self, links: Vec<String>, inspect_only: bool) {
-        if self.busy.peek().is_some() {
-            return;
+    pub fn cancel_active(&mut self) {
+        let queued_ids: Vec<u64> = {
+            let mut q = self.queue.lock().expect("queue lock");
+            q.drain(..).map(|p| p.id).collect()
+        };
+        for id in queued_ids {
+            let _ = self.tx.send(UiEvent::Finished {
+                id,
+                stage: JobStage::Cancelled,
+                dest: None,
+                extract: None,
+            });
         }
+        for running in self.running.lock().expect("running lock").values() {
+            let _ = running.cancel_tx.send(true);
+        }
+    }
+
+    fn sync_busy(&mut self) {
+        let running = self.running.lock().expect("running lock");
+        let next = if running.is_empty() {
+            None
+        } else if running.values().any(|r| !r.inspect_only) {
+            Some(BusyMode::Downloading)
+        } else {
+            Some(BusyMode::Inspecting)
+        };
+        drop(running);
+        if *self.busy.peek() != next {
+            self.busy.set(next);
+        }
+    }
+
+    /// Start queued transfers up to `max_concurrent_transfers`.
+    pub fn pump_queue(&mut self) {
+        let limit = (*self.max_concurrent_transfers.peek()).clamp(1, 8);
+        loop {
+            let next_job = {
+                let mut running = self.running.lock().expect("running lock");
+                if running.len() >= limit {
+                    None
+                } else {
+                    let mut q = self.queue.lock().expect("queue lock");
+                    if let Some(pending) = q.pop_front() {
+                        let (cancel_tx, cancel_rx) = watch::channel(false);
+                        running.insert(
+                            pending.id,
+                            RunningJob {
+                                cancel_tx,
+                                inspect_only: pending.inspect_only,
+                            },
+                        );
+                        Some((pending, cancel_rx))
+                    } else {
+                        None
+                    }
+                }
+            };
+
+            let Some((pending, cancel_rx)) = next_job else {
+                break;
+            };
+
+            let api = self.api.clone();
+            let tx = self.tx.clone();
+            tokio::spawn(async move {
+                run_single_job_worker(api, pending, cancel_rx, tx).await;
+            });
+        }
+        self.sync_busy();
+    }
+
+    fn enqueue_jobs(
+        &mut self,
+        links: Vec<String>,
+        out_path: PathBuf,
+        mode: DownloadMode,
+        concurrency: usize,
+        inspect_only: bool,
+    ) {
         if links.is_empty() {
             self.toast(
                 ToastKind::Info,
@@ -428,28 +565,28 @@ impl App {
             return;
         }
 
-        let mode = *self.mode.peek();
-        let concurrency = (*self.concurrency.peek()).clamp(1, 64);
         let quiet = *self.quiet.peek();
-        let out_raw = self.out_dir.peek().trim().to_string();
-        let out_path = if out_raw.is_empty() {
-            PathBuf::from(".")
-        } else {
-            PathBuf::from(&out_raw)
-        };
-        self.persist_prefs();
-
         let incoming_keys: Vec<String> = links.iter().map(|l| link_key(l)).collect();
 
-        let mut queued = Vec::with_capacity(links.len());
+        let mut pending_batch = Vec::with_capacity(links.len());
         let mut new_jobs = Vec::with_capacity(links.len());
         for link in links {
             let id = next_id();
-            queued.push((id, link.clone()));
+            pending_batch.push(PendingJob {
+                id,
+                input: link.clone(),
+                out_dir: out_path.clone(),
+                mode,
+                concurrency,
+                inspect_only,
+            });
             new_jobs.push(TransferJob {
                 id,
                 input: link,
                 mode,
+                out_dir: out_path.clone(),
+                concurrency,
+                inspect_only,
                 stage: JobStage::Queued,
                 meta: None,
                 files: Vec::new(),
@@ -485,29 +622,59 @@ impl App {
             *list = new_jobs;
         }
 
-        let (cancel_sender, cancel_rx) = watch::channel(false);
-        *self.cancel_tx.lock().expect("cancel lock") = Some(cancel_sender);
-        self.busy.set(Some(if inspect_only {
-            BusyMode::Inspecting
-        } else {
-            BusyMode::Downloading
-        }));
+        {
+            let mut q = self.queue.lock().expect("queue lock");
+            q.extend(pending_batch);
+        }
+        self.pump_queue();
+    }
 
-        let api = self.api.clone();
-        let tx = self.tx.clone();
-        tokio::spawn(async move {
-            run_batch_worker(
-                api,
-                queued,
-                out_path,
-                mode,
-                concurrency,
-                inspect_only,
-                cancel_rx,
-                tx,
+    /// Enqueue one or more links using the currently selected UI controls.
+    pub fn download_links(&mut self, links: Vec<String>, inspect_only: bool) {
+        let mode = *self.mode.peek();
+        let concurrency = (*self.concurrency.peek()).clamp(1, 64);
+        let out_raw = self.out_dir.peek().trim().to_string();
+        let out_path = if out_raw.is_empty() {
+            PathBuf::from(".")
+        } else {
+            PathBuf::from(&out_raw)
+        };
+        self.persist_prefs();
+        self.enqueue_jobs(links, out_path, mode, concurrency, inspect_only);
+    }
+
+    /// Retry a failed, incomplete, or cancelled job card with its original parameters.
+    pub fn retry_job(&mut self, id: u64) {
+        let spec = self.jobs.peek().iter().find(|j| j.id == id).map(|j| {
+            (
+                j.input.clone(),
+                j.out_dir.clone(),
+                j.mode,
+                j.concurrency,
+                j.inspect_only,
             )
-            .await;
         });
+        let Some((input, out_dir, mode, concurrency, inspect_only)) = spec else {
+            return;
+        };
+        self.jobs.write().retain(|j| j.id != id);
+        self.enqueue_jobs(vec![input], out_dir, mode, concurrency, inspect_only);
+    }
+
+    /// Re-download a transfer from the persisted History section.
+    pub fn retry_history_entry(&mut self, entry: HistoryEntry) {
+        let concurrency = (*self.concurrency.peek()).clamp(1, 64);
+        let out_dir = if entry.out_dir.as_os_str().is_empty() {
+            let out_raw = self.out_dir.peek().trim().to_string();
+            if out_raw.is_empty() {
+                PathBuf::from(".")
+            } else {
+                PathBuf::from(out_raw)
+            }
+        } else {
+            entry.out_dir
+        };
+        self.enqueue_jobs(vec![entry.input], out_dir, entry.mode, concurrency, false);
     }
 
     /// Launch either an Inspect pass (`inspect_only = true`) or a full Download batch
@@ -573,7 +740,9 @@ pub fn spawn_drain(mut app: App, mut rx: mpsc::UnboundedReceiver<UiEvent>) {
                 batch.push(ev);
             }
             let now = Instant::now();
-            let mut finish_batch: Option<bool> = None;
+            let mut finished_ids: Vec<u64> = Vec::new();
+            let mut new_history: Vec<HistoryEntry> = Vec::new();
+            let mut any_download_error = false;
             {
                 let mut jobs = app.jobs.write();
                 for ev in batch {
@@ -658,6 +827,7 @@ pub fn spawn_drain(mut app: App, mut rx: mpsc::UnboundedReceiver<UiEvent>) {
                             extract,
                         } => {
                             rates.remove(&id);
+                            finished_ids.push(id);
                             if let Some(j) = jobs.iter_mut().find(|j| j.id == id) {
                                 if matches!(stage, JobStage::Done) {
                                     if let Some(t) = j.bytes_total {
@@ -669,6 +839,9 @@ pub fn spawn_drain(mut app: App, mut rx: mpsc::UnboundedReceiver<UiEvent>) {
                                     JobStage::Incomplete { .. } | JobStage::Failed { .. }
                                 ) {
                                     j.expanded = true;
+                                    if !j.inspect_only {
+                                        any_download_error = true;
+                                    }
                                 }
                                 j.speed_bps = 0;
                                 j.eta_secs = None;
@@ -677,32 +850,63 @@ pub fn spawn_drain(mut app: App, mut rx: mpsc::UnboundedReceiver<UiEvent>) {
                                     j.dest_path = dest;
                                 }
                                 j.extract_report = extract;
+
+                                if !j.inspect_only {
+                                    if let Some((status, detail)) = history_status_for(&j.stage) {
+                                        let code = j
+                                            .meta
+                                            .as_ref()
+                                            .map(|m| m.code.clone())
+                                            .unwrap_or_else(|| link_key(&j.input));
+                                        new_history.push(HistoryEntry {
+                                            id: j.id,
+                                            input: j.input.clone(),
+                                            code,
+                                            title: j.display_title(),
+                                            mode: j.mode,
+                                            out_dir: j.out_dir.clone(),
+                                            dest_path: j.dest_path.clone(),
+                                            file_count: j
+                                                .meta
+                                                .as_ref()
+                                                .map(|m| m.file_count)
+                                                .unwrap_or(0),
+                                            file_size: j
+                                                .meta
+                                                .as_ref()
+                                                .map(|m| m.file_size)
+                                                .unwrap_or(0),
+                                            status,
+                                            detail,
+                                            finished_at: history::now_unix(),
+                                        });
+                                    }
+                                }
                             }
-                        }
-                        UiEvent::BatchDone { inspect_only } => {
-                            finish_batch = Some(inspect_only);
                         }
                     }
                 }
             }
-            if let Some(inspect_only) = finish_batch {
-                *app.cancel_tx.lock().expect("cancel lock") = None;
-                app.busy.set(None);
-                if !inspect_only && !*app.quiet.peek() {
-                    let jobs = app.jobs.peek();
-                    let any_err = jobs.iter().take(1).any(|j| {
-                        matches!(
-                            j.stage,
-                            JobStage::Failed { .. } | JobStage::Incomplete { .. }
-                        )
-                    });
-                    if any_err {
-                        app.toast(
-                            ToastKind::Error,
-                            "Batch finished with errors",
-                            Some("Check transfer cards for details.".into()),
-                        );
+            if !new_history.is_empty() {
+                let mut hist = app.history.write();
+                for entry in new_history {
+                    history::push(&mut hist, entry);
+                }
+            }
+            if !finished_ids.is_empty() {
+                {
+                    let mut running = app.running.lock().expect("running lock");
+                    for id in finished_ids {
+                        running.remove(&id);
                     }
+                }
+                app.pump_queue();
+                if any_download_error && app.busy.peek().is_none() && !*app.quiet.peek() {
+                    app.toast(
+                        ToastKind::Error,
+                        "Transfer finished with errors",
+                        Some("Check transfer cards for details.".into()),
+                    );
                 }
             }
         }
@@ -725,63 +929,61 @@ pub async fn list_all(api: &ApiClient, meta: &TransferMeta) -> Result<Vec<FileEn
     Ok(files)
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_batch_worker(
+fn history_status_for(stage: &JobStage) -> Option<(HistoryStatus, Option<String>)> {
+    match stage {
+        JobStage::Done => Some((HistoryStatus::Done, None)),
+        JobStage::Incomplete { reason } => Some((HistoryStatus::Incomplete, Some(reason.clone()))),
+        JobStage::Failed { message, .. } => Some((HistoryStatus::Failed, Some(message.clone()))),
+        JobStage::Cancelled => Some((HistoryStatus::Cancelled, None)),
+        _ => None,
+    }
+}
+
+async fn run_single_job_worker(
     api: ApiClient,
-    queued: Vec<(u64, String)>,
-    out_dir: PathBuf,
-    mode: DownloadMode,
-    concurrency: usize,
-    inspect_only: bool,
+    job: PendingJob,
     mut cancel_rx: watch::Receiver<bool>,
     tx: mpsc::UnboundedSender<UiEvent>,
 ) {
+    if *cancel_rx.borrow() {
+        let _ = tx.send(UiEvent::Finished {
+            id: job.id,
+            stage: JobStage::Cancelled,
+            dest: None,
+            extract: None,
+        });
+        return;
+    }
+
     let fetcher = Fetcher::new(
         api.clone(),
         FetchOptions {
-            concurrency,
+            concurrency: job.concurrency,
             ..Default::default()
         },
     );
 
-    for (idx, (id, link)) in queued.iter().enumerate() {
-        let id = *id;
-        if *cancel_rx.borrow() {
-            for &(rem_id, _) in &queued[idx..] {
-                let _ = tx.send(UiEvent::Finished {
-                    id: rem_id,
-                    stage: JobStage::Cancelled,
-                    dest: None,
-                    extract: None,
-                });
-            }
-            break;
+    let fut = process_single_job(
+        &api,
+        &fetcher,
+        job.id,
+        &job.input,
+        &job.out_dir,
+        job.mode,
+        job.inspect_only,
+        &tx,
+    );
+    tokio::select! {
+        _ = cancel_rx.changed() => {
+            let _ = tx.send(UiEvent::Finished {
+                id: job.id,
+                stage: JobStage::Cancelled,
+                dest: None,
+                extract: None,
+            });
         }
-
-        let fut = process_single_job(&api, &fetcher, id, link, &out_dir, mode, inspect_only, &tx);
-        tokio::select! {
-            _ = cancel_rx.changed() => {
-                let _ = tx.send(UiEvent::Finished {
-                    id,
-                    stage: JobStage::Cancelled,
-                    dest: None,
-                    extract: None,
-                });
-                for &(rem_id, _) in &queued[idx + 1..] {
-                    let _ = tx.send(UiEvent::Finished {
-                        id: rem_id,
-                        stage: JobStage::Cancelled,
-                        dest: None,
-                        extract: None,
-                    });
-                }
-                break;
-            }
-            () = fut => {}
-        }
+        () = fut => {}
     }
-
-    let _ = tx.send(UiEvent::BatchDone { inspect_only });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1077,12 +1279,23 @@ async fn process_single_job(
     }
 }
 
-/// Drain arguments forwarded from later `rakuten-ui` launches into the open window.
+/// Drain arguments forwarded from later `rakuten-ui` launches into the open window
+/// and raise/focus the window so the user immediately sees the new links.
 #[cfg_attr(test, allow(dead_code))]
-pub fn spawn_handoff(mut app: App, mut incoming: crate::instance::Incoming) {
+pub fn spawn_handoff(
+    mut app: App,
+    mut incoming: crate::instance::Incoming,
+    window: Option<Arc<dyn dioxus_native::winit::window::Window>>,
+) {
     spawn_forever(async move {
         while let Some(args) = incoming.recv().await {
             app.apply_handoff_args(args);
+            if let Some(ref w) = window {
+                w.focus_window();
+                w.request_user_attention(Some(
+                    dioxus_native::winit::window::UserAttentionType::Informational,
+                ));
+            }
         }
     });
 }

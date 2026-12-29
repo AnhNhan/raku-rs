@@ -29,6 +29,8 @@ pub struct Prefs {
     pub mode: DownloadMode,
     /// Concurrent files per transfer (`--concurrency <N>`, default 8).
     pub concurrency: usize,
+    /// Max concurrent transfers in the UI queue (default 2, range 1..=8).
+    pub max_concurrent_transfers: usize,
     /// Quiet output toggle (`--quiet`).
     pub quiet: bool,
 }
@@ -40,6 +42,7 @@ impl Default for Prefs {
             out_dir: None,
             mode: DownloadMode::Direct,
             concurrency: 8,
+            max_concurrent_transfers: 2,
             quiet: false,
         }
     }
@@ -106,6 +109,7 @@ mod tests {
             out_dir: Some("/tmp/rakuten".into()),
             mode: DownloadMode::ZipExtract,
             concurrency: 16,
+            max_concurrent_transfers: 4,
             quiet: true,
         };
         let s = toml::to_string(&custom).unwrap();
