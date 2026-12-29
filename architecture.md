@@ -31,12 +31,16 @@ live with plain HTTP — **no auth, no cookies, no reCAPTCHA**:
 2. `GET {server}v1/link/{code}/list?start_pos&end_pos&transfer_id` → paginated
    file list: `path` (name), `size`, `key` (storage object key), `downloadable`.
 3. Fetch bytes via one of two anonymous transports:
-   - **Per-file:** `POST {server}v1/link/{code}/view` `{path,size}` → a presigned
-     CloudFront URL for that file. **Supports HTTP Range (206).** URLs are
-     short-lived (`Expires`) — mint just-in-time.
-   - **Zip-all:** `POST {server}v1/link/{code}/download/web` `{transfer_id,…}` →
-     one server-generated zip URL. **Ignores Range** (single-stream), but each
-     entry carries CRC-32.
+   - **Per-file:** `POST {server}v1/link/{code}/view`
+     `{path,size,os_type,app_version}` → a presigned CloudFront URL for that
+     file. **Supports HTTP Range (206).** URLs are short-lived (`Expires`, ~3h) —
+     mint just-in-time.
+   - **Zip-all:** first register the link key via
+     `POST api.rakuten-drive.com/transfer/v1/key/search/{code}` (else the next
+     call returns `NO_SUCH_KEY`), then
+     `POST {server}v1/link/{code}/download/web` `{transfer_id,…}` → one
+     server-generated zip URL. **Ignores Range** (single-stream), but each entry
+     carries CRC-32.
 
 The reCAPTCHA-Enterprise / Firebase-App-Check / Cognito traffic the SPA also emits
 belongs to other features (upload, S3-direct) — **not** required for this download
@@ -51,12 +55,13 @@ A Cargo workspace with two crates:
   transfer (per-file parallel or zip stream) with dedupe + integrity. Async,
   front-end-agnostic, returning plain serializable results and typed errors; no
   CLI / terminal dependencies. Internally:
-  - **api** — the private-API client (relay/query + list + view/download/web);
-    owns the anonymous handshake and presigned-URL expiry.
-  - **fetch** — byte source: per-file presigned GET with Range/parallel, or a
-    single zip stream.
-  - **extract** — bytes → file tree: direct per-file writes or streaming zip
-    extraction; dedupe; integrity; folder structure.
+  - **api** — the private-API client: resolution (relay/query + list) and URL
+    minting (view / download/web, the latter needing key/search first); owns the
+    anonymous handshake and presigned-URL expiry.
+  - **fetch** — download to disk: per-file parallel (size-verified, retried,
+    per-file isolated) or zip save as a single `.zip`.
+  - **extract** — zip processing: streaming unzip, dedupe, CRC-32 integrity
+    (deferred; per-file writes live in fetch).
 - **`rakuten-rs` — the CLI binary crate.** A thin front-end over the core: link
   intake (args / file / stdin), `--out`, `--zip`, concurrency, progress, exit
   codes.
