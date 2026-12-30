@@ -139,7 +139,7 @@ jobs:
     continue-on-error: true
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@1.91
+      - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-apple-darwin,aarch64-apple-darwin
       - uses: Swatinem/rust-cache@v2
@@ -208,6 +208,7 @@ jobs:
         run: |
           shopt -s nullglob
           gh release create "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
             --title "raku-rs ${GITHUB_REF_NAME}" \
             --notes-file RELEASE_NOTES.md \
             dist/*.tar.gz dist/*.zip dist/*.deb dist/*.rpm dist/*.sha256 SHA256SUMS.txt
