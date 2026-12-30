@@ -770,7 +770,7 @@ async fn settings_drawer_opens_edits_prefs_and_closes() {
     let mut h = Harness::new(server.uri(), StartupArgs::default());
 
     assert!(h.query_all("#settings-drawer").is_empty());
-    assert!(h.text().contains("8 files · 2× queue"));
+    assert!(h.text().contains("8 parallel · 2 transfers"));
 
     // Open drawer via topbar Settings button.
     h.click_button("Settings");
@@ -784,7 +784,7 @@ async fn settings_drawer_opens_edits_prefs_and_closes() {
     let quiet = h.query("#quiet-toggle");
     h.click(quiet);
     assert!(*h.app().quiet.peek());
-    assert!(h.text().contains("8 files · 3× queue · Quiet"));
+    assert!(h.text().contains("8 parallel · 3 transfers · Quiet"));
 
     // Close drawer via Close button.
     h.click_button("Close");

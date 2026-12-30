@@ -44,6 +44,7 @@ pub(crate) enum CliZipMode {
 }
 
 const APP_DISPLAY_NAME: &str = "raku-rs";
+const APP_REPO_URL: &str = "https://github.com/AnhNhan/raku-rs";
 
 /// Startup CLI arguments accepted by `rakuten-ui` (identical flags to `rakuten-rs`).
 #[derive(Parser, Debug, Default, Clone)]
@@ -387,9 +388,14 @@ pub(crate) fn AppShell(include_fonts: bool) -> Element {
     let is_settings_open = *app.settings_open.read();
 
     let summary_text = {
+        let transfers_word = if max_transfers_val == 1 {
+            "transfer"
+        } else {
+            "transfers"
+        };
         let mut parts = vec![
-            format!("{conc_val} files"),
-            format!("{max_transfers_val}× queue"),
+            format!("{conc_val} parallel"),
+            format!("{max_transfers_val} {transfers_word}"),
         ];
         if quiet_val {
             parts.push("Quiet".to_string());
@@ -468,6 +474,8 @@ fn SettingsDrawer() -> Element {
     let mut app_notify = app.clone();
     let mut app_dec = app.clone();
     let mut app_inc = app.clone();
+    let app_repo = app.clone();
+    let app_ver = format!("{APP_DISPLAY_NAME} v{}", env!("CARGO_PKG_VERSION"));
 
     rsx! {
         div {
@@ -656,6 +664,30 @@ fn SettingsDrawer() -> Element {
                                 }
                             }
                             div { class: "field-hint", "Adjust interface zoom (85%–160%)" }
+                        }
+                    }
+
+                    // 4. About
+                    div { class: "drawer-section",
+                        span { class: "drawer-section-title", "About" }
+                        div { class: "about-row",
+                            span { class: "about-ver", "{app_ver}" }
+                            button {
+                                id: "repo-link",
+                                class: "repo-link",
+                                title: APP_REPO_URL,
+                                onclick: move |_| {
+                                    if let Err(e) = platform::open_url(APP_REPO_URL) {
+                                        app_repo.toast(
+                                            ToastKind::Error,
+                                            "Couldn't open repository URL",
+                                            Some(e),
+                                        );
+                                    }
+                                },
+                                Icon { name: "link", size: 12 }
+                                span { "github.com/AnhNhan/raku-rs" }
+                            }
                         }
                     }
                 }

@@ -8,7 +8,7 @@ maintainer: "rakuten-rs maintainers"
 description: |
   Native Rust client for Rakuten Drive share links (CLI, MCP server, and desktop UI).
   Unofficial client; not affiliated with Rakuten.
-homepage: https://github.com/AnhNhan/rakuten-rs
+homepage: https://github.com/AnhNhan/raku-rs
 license: "MIT OR Apache-2.0"
 
 contents:

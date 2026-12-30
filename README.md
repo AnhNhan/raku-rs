@@ -1,4 +1,4 @@
-# rakuten-rs
+# raku-rs
 
 Native Rust downloader for public [Rakuten Drive](https://www.rakuten-drive.com/) share links (`https://www.rakuten-drive.com/dl/…`) — no browser, no Rakuten account.
 
@@ -20,7 +20,7 @@ Add the flake input and enable whichever faces you want:
 
 ```nix
 {
-  inputs.rakuten-rs.url = "github:AnhNhan/rakuten-rs";
+  inputs.rakuten-rs.url = "github:AnhNhan/raku-rs";
 
   outputs = { nixpkgs, rakuten-rs, ... }: {
     nixosConfigurations.myhost = nixpkgs.lib.nixosSystem {
@@ -59,9 +59,9 @@ Add the flake input and enable whichever faces you want:
 ### Nix profile / ad-hoc run
 
 ```bash
-nix run github:AnhNhan/rakuten-rs -- https://www.rakuten-drive.com/dl/<CODE>
-nix run github:AnhNhan/rakuten-rs#rakuten-ui
-nix profile install github:AnhNhan/rakuten-rs#rakuten-ui
+nix run github:AnhNhan/raku-rs -- https://www.rakuten-drive.com/dl/<CODE>
+nix run github:AnhNhan/raku-rs#rakuten-ui
+nix profile install github:AnhNhan/raku-rs#rakuten-ui
 ```
 
 ### Debian / Ubuntu (`.deb`) and Fedora / RHEL (`.rpm`)
@@ -125,7 +125,7 @@ cat links.txt | rakuten-rs --quiet
 
 ### Desktop UI (`rakuten-ui`)
 
-Launch from your application menu (**Rakuten RS**) or terminal. Accepts the same startup flags as the CLI (`LINKS`, `--links-file`, `--out`, `--zip[=raw|extract]`, `--concurrency`, `--quiet`). On Unix, launching a second instance forwards its arguments to the already-open window over a Unix socket in `$XDG_STATE_HOME/rakuten-rs/rakuten-ui.sock`.
+Launch from your application menu (**raku-rs**) or terminal. Accepts the same startup flags as the CLI (`LINKS`, `--links-file`, `--out`, `--zip[=raw|extract]`, `--concurrency`, `--quiet`). On Unix, launching a second instance forwards its arguments to the already-open window over a Unix socket in `$XDG_STATE_HOME/rakuten-rs/rakuten-ui.sock`.
 
 ### MCP Server (`rakuten-mcp`)
 

@@ -14,6 +14,7 @@ edition = "2021"
 # (blitz-*, stylo_taffy, accesskit_xplat).
 rust-version = "1.91"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/AnhNhan/raku-rs"
 
 # The dependency stack is staged ahead of the features that use it; don't warn
 # about unused deps while the crates are still evolving.

@@ -194,7 +194,7 @@ jobs:
           shopt -s nullglob
           cat dist/*.sha256 | sort -k2 > SHA256SUMS.txt
           {
-            echo "## rakuten-rs ${GITHUB_REF_NAME}"
+            echo "## raku-rs ${GITHUB_REF_NAME}"
             echo ""
             echo "### Artifacts"
             echo ""
@@ -208,6 +208,6 @@ jobs:
         run: |
           shopt -s nullglob
           gh release create "$GITHUB_REF_NAME" \
-            --title "rakuten-rs ${GITHUB_REF_NAME}" \
+            --title "raku-rs ${GITHUB_REF_NAME}" \
             --notes-file RELEASE_NOTES.md \
             dist/*.tar.gz dist/*.zip dist/*.deb dist/*.rpm dist/*.sha256 SHA256SUMS.txt
