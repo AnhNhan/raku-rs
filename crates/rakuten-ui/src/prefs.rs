@@ -33,6 +33,8 @@ pub struct Prefs {
     pub max_concurrent_transfers: usize,
     /// Quiet output toggle (`--quiet`).
     pub quiet: bool,
+    /// Desktop notification toggle when the window is unfocused (default true).
+    pub notify: bool,
 }
 
 impl Default for Prefs {
@@ -44,6 +46,7 @@ impl Default for Prefs {
             concurrency: 8,
             max_concurrent_transfers: 2,
             quiet: false,
+            notify: true,
         }
     }
 }
@@ -102,6 +105,7 @@ mod tests {
         assert_eq!(empty.mode, DownloadMode::Direct);
         assert_eq!(empty.concurrency, 8);
         assert!(!empty.quiet);
+        assert!(empty.notify);
         assert_eq!(empty.scale, None);
 
         let custom = Prefs {
@@ -111,6 +115,7 @@ mod tests {
             concurrency: 16,
             max_concurrent_transfers: 4,
             quiet: true,
+            notify: false,
         };
         let s = toml::to_string(&custom).unwrap();
         let back: Prefs = toml::from_str(&s).unwrap();

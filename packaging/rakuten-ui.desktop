@@ -1,11 +1,11 @@
 [Desktop Entry]
 Type=Application
-Name=Rakuten RS
+Name=raku-rs
 GenericName=Share-link downloader
-Comment=Download Rakuten Drive share links directly to disk
+Comment=Unofficial share-link downloader
 Exec=rakuten-ui %U
 Icon=rakuten-ui
 Categories=Network;FileTransfer;
-Keywords=rakuten;drive;download;share;
+Keywords=raku;download;share;
 StartupNotify=true
 StartupWMClass=rakuten-ui

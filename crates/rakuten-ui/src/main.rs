@@ -18,6 +18,7 @@ mod ui;
 #[cfg(test)]
 mod e2e_tests;
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -42,12 +43,14 @@ pub(crate) enum CliZipMode {
     Extract,
 }
 
+const APP_DISPLAY_NAME: &str = "raku-rs";
+
 /// Startup CLI arguments accepted by `rakuten-ui` (identical flags to `rakuten-rs`).
 #[derive(Parser, Debug, Default, Clone)]
 #[command(
     name = "rakuten-ui",
     version,
-    about = "Minimal desktop UI for downloading Rakuten Drive share links"
+    about = "Minimal unofficial desktop UI for downloading public share links"
 )]
 pub(crate) struct StartupArgs {
     /// Share links (full URL or bare code) to pre-populate.
@@ -104,7 +107,7 @@ fn parse_startup_args(raw_argv: impl IntoIterator<Item = String>) -> (StartupArg
 
 fn build_window_attributes() -> dioxus_native::WindowAttributes {
     let mut window = dioxus_native::WindowAttributes::default()
-        .with_title("Rakuten RS")
+        .with_title(APP_DISPLAY_NAME)
         .with_surface_size(dioxus_native::LogicalSize::new(940.0, 740.0))
         .with_min_surface_size(dioxus_native::LogicalSize::new(680.0, 520.0))
         .with_window_icon(icon::app_window_icon(128));
@@ -273,6 +276,7 @@ pub(crate) fn use_app_state(boot: BootConfig) -> App {
         .clamp(1, 64);
     let init_max_transfers = saved.max_concurrent_transfers.clamp(1, 8);
     let init_quiet = if boot.args.quiet { true } else { saved.quiet };
+    let init_notify = saved.notify;
     let init_scale = saved.scale.unwrap_or_else(|| prefs::default_scale(hidpi));
     let init_history = history::load();
 
@@ -284,10 +288,13 @@ pub(crate) fn use_app_state(boot: BootConfig) -> App {
     let concurrency = use_signal(move || init_conc);
     let max_concurrent_transfers = use_signal(move || init_max_transfers);
     let quiet = use_signal(move || init_quiet);
+    let notify = use_signal(move || init_notify);
+    let window_focused = use_signal(|| true);
     let scale = use_signal(move || init_scale);
     let jobs = use_signal(Vec::<TransferJob>::new);
     let history_sig = use_signal(move || init_history);
     let history_open = use_signal(|| false);
+    let settings_open = use_signal(|| false);
     let busy = use_signal(|| None::<BusyMode>);
     let toasts = use_signal(Vec::<state::Toast>::new);
 
@@ -305,10 +312,13 @@ pub(crate) fn use_app_state(boot: BootConfig) -> App {
             concurrency,
             max_concurrent_transfers,
             quiet,
+            notify,
+            window_focused,
             scale,
             jobs,
             history: history_sig,
             history_open,
+            settings_open,
             busy,
             toasts,
             tx,
@@ -370,37 +380,54 @@ pub(crate) fn AppShell(include_fonts: bool) -> Element {
         }
     });
     let root_px = 16.0 * (app.scale)();
-    let scale_pct = ((app.scale)() * 100.0).round() as i32;
+    let conc_val = *app.concurrency.read();
+    let max_transfers_val = *app.max_concurrent_transfers.read();
+    let notify_val = *app.notify.read();
+    let quiet_val = *app.quiet.read();
+    let is_settings_open = *app.settings_open.read();
 
-    let mut app_dec = app.clone();
-    let mut app_inc = app.clone();
+    let summary_text = {
+        let mut parts = vec![
+            format!("{conc_val} files"),
+            format!("{max_transfers_val}× queue"),
+        ];
+        if quiet_val {
+            parts.push("Quiet".to_string());
+        } else if !notify_val {
+            parts.push("No notify".to_string());
+        }
+        parts.join(" · ")
+    };
+
+    let mut settings_sig_pill = app.settings_open;
+    let mut settings_sig_btn = app.settings_open;
     let has_window =
         try_consume_context::<Arc<dyn dioxus_native::winit::window::Window>>().is_some();
 
     rsx! {
         style { {css.as_str()} }
         style { {format!("html {{ font-size: {root_px:.2}px; }}")} }
-        document::Title { "Rakuten RS" }
+        document::Title { "raku-rs" }
         div { class: "shell",
             div { class: "topbar",
                 BrandMark { size: 34 }
                 div {
-                    div { class: "brand-title", "Rakuten RS" }
-                    div { class: "brand-sub", "Share-link downloader · anonymous · cross-platform" }
+                    div { class: "brand-title", "{APP_DISPLAY_NAME}" }
+                    div { class: "brand-sub", "Unofficial share-link downloader · anonymous · cross-platform" }
                 }
                 div { class: "topbar-right",
-                    div { class: "scale-ctl",
-                        button {
-                            class: "scale-btn",
-                            onclick: move |_| app_dec.adjust_scale(-0.05),
-                            "−"
-                        }
-                        span { class: "scale-val", "{scale_pct}%" }
-                        button {
-                            class: "scale-btn",
-                            onclick: move |_| app_inc.adjust_scale(0.05),
-                            "+"
-                        }
+                    button {
+                        id: "settings-summary",
+                        class: "settings-pill",
+                        title: "Open settings",
+                        onclick: move |_| settings_sig_pill.set(!is_settings_open),
+                        "{summary_text}"
+                    }
+                    Btn {
+                        small: true,
+                        icon: Some("settings"),
+                        onclick: move |_| settings_sig_btn.set(!is_settings_open),
+                        "Settings"
                     }
                 }
             }
@@ -410,8 +437,11 @@ pub(crate) fn AppShell(include_fonts: bool) -> Element {
                 JobsSection {}
                 HistorySection {}
             }
+            if is_settings_open {
+                SettingsDrawer {}
+            }
             if has_window {
-                WindowDropHandler {}
+                WindowEventHandler {}
             }
             Toasts {}
         }
@@ -419,9 +449,241 @@ pub(crate) fn AppShell(include_fonts: bool) -> Element {
 }
 
 #[component]
-fn WindowDropHandler() -> Element {
+fn SettingsDrawer() -> Element {
     let app = use_context::<App>();
+    let mode_val = *app.mode.read();
+    let conc_val = *app.concurrency.read();
+    let max_transfers_val = *app.max_concurrent_transfers.read();
+    let quiet_val = *app.quiet.read();
+    let notify_val = *app.notify.read();
+    let scale_pct = ((app.scale)() * 100.0).round() as i32;
+
+    let mut close_backdrop = app.settings_open;
+    let mut close_btn = app.settings_open;
+    let mut app_c_dec = app.clone();
+    let mut app_c_inc = app.clone();
+    let mut app_mt_dec = app.clone();
+    let mut app_mt_inc = app.clone();
+    let mut app_quiet = app.clone();
+    let mut app_notify = app.clone();
+    let mut app_dec = app.clone();
+    let mut app_inc = app.clone();
+
+    rsx! {
+        div {
+            id: "settings-backdrop",
+            class: "drawer-backdrop",
+            onclick: move |_| close_backdrop.set(false),
+            div {
+                id: "settings-drawer",
+                class: "drawer",
+                onclick: move |evt| evt.stop_propagation(),
+                div { class: "drawer-head",
+                    span { class: "drawer-title",
+                        Icon { name: "settings", size: 16 }
+                        "Settings"
+                    }
+                    Btn {
+                        small: true,
+                        kind: BtnKind::Ghost,
+                        icon: Some("x"),
+                        onclick: move |_| close_btn.set(false),
+                        "Close"
+                    }
+                }
+
+                div { class: "drawer-body",
+                    // 1. Concurrency
+                    div { class: "drawer-section",
+                        span { class: "drawer-section-title", "Concurrency" }
+
+                        div { class: "flag-col",
+                            div { class: "field-head",
+                                span { class: "field-label", "Parallel Files" }
+                                span { class: "flag-pill", "--concurrency" }
+                            }
+                            div { class: "row-inline",
+                                div {
+                                    class: "stepper",
+                                    class: if mode_val != DownloadMode::Direct { "dimmed" },
+                                    button {
+                                        id: "conc-dec",
+                                        class: "step-btn",
+                                        disabled: mode_val != DownloadMode::Direct || conc_val <= 1,
+                                        onclick: move |_| app_c_dec.set_concurrency(conc_val.saturating_sub(1)),
+                                        "−"
+                                    }
+                                    span { class: "step-val", "{conc_val}" }
+                                    button {
+                                        id: "conc-inc",
+                                        class: "step-btn",
+                                        disabled: mode_val != DownloadMode::Direct || conc_val >= 64,
+                                        onclick: move |_| app_c_inc.set_concurrency(conc_val + 1),
+                                        "+"
+                                    }
+                                }
+                                div { class: "preset-row",
+                                    for preset in [1usize, 4, 8, 16] {
+                                        {
+                                            let is_active = conc_val == preset && mode_val == DownloadMode::Direct;
+                                            let is_dis = mode_val != DownloadMode::Direct;
+                                            let mut app_p = app.clone();
+                                            rsx! {
+                                                button {
+                                                    key: "{preset}",
+                                                    class: "preset-chip",
+                                                    class: if is_active { "active" },
+                                                    disabled: is_dis,
+                                                    onclick: move |_| app_p.set_concurrency(preset),
+                                                    "{preset}"
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            div { class: "field-hint",
+                                if mode_val == DownloadMode::Direct {
+                                    "Concurrent file streams per link (default 8)"
+                                } else {
+                                    "Server ZIP downloads use a single stream"
+                                }
+                            }
+                        }
+
+                        div { class: "flag-col",
+                            div { class: "field-head",
+                                span { class: "field-label", "Max Transfers" }
+                            }
+                            div { class: "row-inline",
+                                div { class: "stepper",
+                                    button {
+                                        id: "max-transfers-dec",
+                                        class: "step-btn",
+                                        disabled: max_transfers_val <= 1,
+                                        onclick: move |_| app_mt_dec.set_max_concurrent_transfers(max_transfers_val.saturating_sub(1)),
+                                        "−"
+                                    }
+                                    span { class: "step-val", "{max_transfers_val}" }
+                                    button {
+                                        id: "max-transfers-inc",
+                                        class: "step-btn",
+                                        disabled: max_transfers_val >= 8,
+                                        onclick: move |_| app_mt_inc.set_max_concurrent_transfers(max_transfers_val + 1),
+                                        "+"
+                                    }
+                                }
+                            }
+                            div { class: "field-hint", "Concurrent transfers running in the queue (1–8)" }
+                        }
+                    }
+
+                    // 2. Behavior
+                    div { class: "drawer-section",
+                        span { class: "drawer-section-title", "Behavior" }
+
+                        div { class: "flag-col",
+                            div { class: "field-head",
+                                span { class: "field-label", "Verbosity" }
+                                span { class: "flag-pill", "--quiet" }
+                            }
+                            div {
+                                id: "quiet-toggle",
+                                class: "check-row",
+                                onclick: move |_| app_quiet.set_quiet(!quiet_val),
+                                CheckBox {
+                                    checked: quiet_val,
+                                    ontoggle: Callback::new({
+                                        let mut app_q = app.clone();
+                                        move |v| app_q.set_quiet(v)
+                                    }),
+                                }
+                                span { "Quiet summary only" }
+                            }
+                            div { class: "field-hint", "Collapse per-file progress unless a file fails" }
+                        }
+
+                        div { class: "flag-col",
+                            div { class: "field-head",
+                                span { class: "field-label", "Desktop Notifications" }
+                            }
+                            div {
+                                id: "notify-toggle",
+                                class: "check-row",
+                                onclick: move |_| app_notify.set_notify(!notify_val),
+                                CheckBox {
+                                    checked: notify_val,
+                                    ontoggle: Callback::new({
+                                        let mut app_n = app.clone();
+                                        move |v| app_n.set_notify(v)
+                                    }),
+                                }
+                                span { "Notify when background transfers finish" }
+                            }
+                            div { class: "field-hint",
+                                if quiet_val {
+                                    "Currently suppressed while Quiet mode is enabled"
+                                } else {
+                                    "Fires once when the queue finishes while the window is unfocused"
+                                }
+                            }
+                        }
+                    }
+
+                    // 3. Appearance
+                    div { class: "drawer-section",
+                        span { class: "drawer-section-title", "Appearance" }
+
+                        div { class: "flag-col",
+                            div { class: "field-head",
+                                span { class: "field-label", "UI Scale" }
+                            }
+                            div { class: "row-inline",
+                                div { class: "scale-ctl",
+                                    button {
+                                        id: "scale-dec",
+                                        class: "scale-btn",
+                                        onclick: move |_| app_dec.adjust_scale(-0.05),
+                                        "−"
+                                    }
+                                    span { class: "scale-val", "{scale_pct}%" }
+                                    button {
+                                        id: "scale-inc",
+                                        class: "scale-btn",
+                                        onclick: move |_| app_inc.adjust_scale(0.05),
+                                        "+"
+                                    }
+                                }
+                            }
+                            div { class: "field-hint", "Adjust interface zoom (85%–160%)" }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn WindowEventHandler() -> Element {
+    let app = use_context::<App>();
+    let mut app_focus = app.clone();
+    let app_title = app.clone();
+    let window = try_consume_context::<Arc<dyn dioxus_native::winit::window::Window>>();
+
+    use_effect(move || {
+        let jobs = app_title.jobs.read();
+        let (active, pct, total_bps) = state::aggregate_active_progress(&jobs);
+        let title = fmt::window_title_for_progress(APP_DISPLAY_NAME, active, pct, total_bps);
+        if let Some(ref w) = window {
+            w.set_title(&title);
+        }
+    });
+
     use_window_event(move |event, event_loop| match event {
+        WindowEvent::Focused(focused) => {
+            app_focus.set_window_focused(*focused);
+        }
         WindowEvent::DragEntered { id, .. } => {
             if let Ok(dt) = event_loop.data_transfer(*id) {
                 if dt.has_type(&TypeHint::UriList) {
@@ -530,7 +792,6 @@ fn ControlsPanel() -> Element {
     let out_user_set = *app.out_dir_user_set.read();
     let mode_val = *app.mode.read();
     let conc_val = *app.concurrency.read();
-    let max_transfers_val = *app.max_concurrent_transfers.read();
     let quiet_val = *app.quiet.read();
     let busy_mode = *app.busy.read();
     let is_busy = busy_mode.is_some();
@@ -568,11 +829,6 @@ fn ControlsPanel() -> Element {
     let mut app_m_direct = app.clone();
     let mut app_m_extract = app.clone();
     let mut app_m_raw = app.clone();
-    let mut app_c_dec = app.clone();
-    let mut app_c_inc = app.clone();
-    let mut app_mt_dec = app.clone();
-    let mut app_mt_inc = app.clone();
-    let mut app_quiet = app.clone();
     let mut app_dl = app.clone();
     let mut app_inspect = app.clone();
     let mut app_cancel = app.clone();
@@ -745,139 +1001,36 @@ fn ControlsPanel() -> Element {
                 div { class: "field-hint", "{layout_hint}" }
             }
 
-            // 3. --zip[=raw|extract], --concurrency <N>, --quiet
-            div { class: "flags-row",
-                div { class: "flag-col grow",
-                    div { class: "field-head",
-                        span { class: "field-label", "Download Mode" }
-                        span { class: "flag-pill", "--zip[=raw|extract]" }
-                    }
-                    div { class: "segmented",
-                        button {
-                            id: "mode-direct",
-                            class: "seg",
-                            class: if mode_val == DownloadMode::Direct { "active" },
-                            onclick: move |_| app_m_direct.set_mode(DownloadMode::Direct),
-                            "Files (Fast)"
-                        }
-                        button {
-                            id: "mode-zip-extract",
-                            class: "seg",
-                            class: if mode_val == DownloadMode::ZipExtract { "active" },
-                            onclick: move |_| app_m_extract.set_mode(DownloadMode::ZipExtract),
-                            "Extract ZIP (CRC-32)"
-                        }
-                        button {
-                            id: "mode-zip-raw",
-                            class: "seg",
-                            class: if mode_val == DownloadMode::ZipRaw { "active" },
-                            onclick: move |_| app_m_raw.set_mode(DownloadMode::ZipRaw),
-                            "Save .zip"
-                        }
-                    }
-                    div { class: "field-hint", "{mode_hint}" }
+            // 3. Download Mode (--zip[=raw|extract])
+            div { class: "field-group",
+                div { class: "field-head",
+                    span { class: "field-label", "Download Mode" }
+                    span { class: "flag-pill", "--zip[=raw|extract]" }
                 }
-
-                div { class: "flag-col",
-                    div { class: "field-head",
-                        span { class: "field-label", "Parallel Files" }
-                        span { class: "flag-pill", "--concurrency" }
+                div { class: "segmented",
+                    button {
+                        id: "mode-direct",
+                        class: "seg",
+                        class: if mode_val == DownloadMode::Direct { "active" },
+                        onclick: move |_| app_m_direct.set_mode(DownloadMode::Direct),
+                        "Files (Fast)"
                     }
-                    div { class: "row-inline",
-                        div {
-                            class: "stepper",
-                            class: if mode_val != DownloadMode::Direct { "dimmed" },
-                            button {
-                                id: "conc-dec",
-                                class: "step-btn",
-                                disabled: mode_val != DownloadMode::Direct || conc_val <= 1,
-                                onclick: move |_| app_c_dec.set_concurrency(conc_val.saturating_sub(1)),
-                                "−"
-                            }
-                            span { class: "step-val", "{conc_val}" }
-                            button {
-                                id: "conc-inc",
-                                class: "step-btn",
-                                disabled: mode_val != DownloadMode::Direct || conc_val >= 64,
-                                onclick: move |_| app_c_inc.set_concurrency(conc_val + 1),
-                                "+"
-                            }
-                        }
-                        div { class: "preset-row",
-                            for preset in [1usize, 4, 8, 16] {
-                                {
-                                    let is_active = conc_val == preset && mode_val == DownloadMode::Direct;
-                                    let is_dis = mode_val != DownloadMode::Direct;
-                                    let mut app_p = app.clone();
-                                    rsx! {
-                                        button {
-                                            key: "{preset}",
-                                            class: "preset-chip",
-                                            class: if is_active { "active" },
-                                            disabled: is_dis,
-                                            onclick: move |_| app_p.set_concurrency(preset),
-                                            "{preset}"
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                    button {
+                        id: "mode-zip-extract",
+                        class: "seg",
+                        class: if mode_val == DownloadMode::ZipExtract { "active" },
+                        onclick: move |_| app_m_extract.set_mode(DownloadMode::ZipExtract),
+                        "Extract ZIP (CRC-32)"
                     }
-                    div { class: "field-hint",
-                        if mode_val == DownloadMode::Direct {
-                            "Concurrent file streams per link (default 8)"
-                        } else {
-                            "Server ZIP downloads use a single stream"
-                        }
+                    button {
+                        id: "mode-zip-raw",
+                        class: "seg",
+                        class: if mode_val == DownloadMode::ZipRaw { "active" },
+                        onclick: move |_| app_m_raw.set_mode(DownloadMode::ZipRaw),
+                        "Save .zip"
                     }
                 }
-
-                div { class: "flag-col",
-                    div { class: "field-head",
-                        span { class: "field-label", "Max Transfers" }
-                    }
-                    div { class: "row-inline",
-                        div { class: "stepper",
-                            button {
-                                id: "max-transfers-dec",
-                                class: "step-btn",
-                                disabled: max_transfers_val <= 1,
-                                onclick: move |_| app_mt_dec.set_max_concurrent_transfers(max_transfers_val.saturating_sub(1)),
-                                "−"
-                            }
-                            span { class: "step-val", "{max_transfers_val}" }
-                            button {
-                                id: "max-transfers-inc",
-                                class: "step-btn",
-                                disabled: max_transfers_val >= 8,
-                                onclick: move |_| app_mt_inc.set_max_concurrent_transfers(max_transfers_val + 1),
-                                "+"
-                            }
-                        }
-                    }
-                    div { class: "field-hint", "Concurrent transfers in queue" }
-                }
-
-                div { class: "flag-col",
-                    div { class: "field-head",
-                        span { class: "field-label", "Verbosity" }
-                        span { class: "flag-pill", "--quiet" }
-                    }
-                    div {
-                        id: "quiet-toggle",
-                        class: "check-row",
-                        onclick: move |_| app_quiet.set_quiet(!quiet_val),
-                        CheckBox {
-                            checked: quiet_val,
-                            ontoggle: Callback::new({
-                                let mut app_q = app.clone();
-                                move |v| app_q.set_quiet(v)
-                            }),
-                        }
-                        span { "Quiet summary only" }
-                    }
-                    div { class: "field-hint", "Collapse per-file progress unless a file fails" }
-                }
+                div { class: "field-hint", "{mode_hint}" }
             }
 
             // 4. Primary actions + live equivalent CLI command preview
@@ -942,14 +1095,14 @@ fn JobsSection() -> Element {
         return rsx! {
             Empty {
                 icon: "download",
-                title: "Ready to download Rakuten Drive links",
-                sub: "Paste one or more share links above (or load a --links-file), pick Direct or ZIP mode, and click Download or Inspect.",
+                title: "Ready to download share links",
+                sub: "Paste one or more share links above (or load a --links-file), pick a mode, and click Download or Inspect.",
             }
         };
     }
 
     let total = jobs.len();
-    let active = jobs.iter().filter(|j| j.stage.is_active()).count();
+    let (active, overall_pct, total_bps) = state::aggregate_active_progress(&jobs);
     let finished = total - active;
     let worst_exit = jobs
         .iter()
@@ -957,13 +1110,24 @@ fn JobsSection() -> Element {
         .max()
         .unwrap_or(0);
 
+    let active_summary = {
+        let mut parts = vec![format!("{active} active")];
+        if let Some(pct) = overall_pct {
+            parts.push(format!("{pct}%"));
+        }
+        if total_bps > 0 {
+            parts.push(fmt::rate(total_bps));
+        }
+        parts.join(" · ")
+    };
+
     let mut app_clear = app.clone();
 
     rsx! {
         div { class: "section-head",
             span { class: "section-title", "Transfers ({total})" }
             if active > 0 {
-                span { class: "badge badge-run", "{active} active" }
+                span { class: "badge badge-run", "{active_summary}" }
             } else if worst_exit == 0 {
                 span { class: "badge badge-ok", "Batch OK (exit 0)" }
             } else {
@@ -1079,10 +1243,35 @@ fn JobCard(job: TransferJob) -> Element {
     // Compose crisp `·`-separated metadata and right-aligned live transfer stats.
     let mut left_stats: Vec<String> = Vec::new();
     let mut right_stats: Vec<String> = Vec::new();
+    let mut expiry_badge: Option<(&'static str, String)> = None;
     if let Some(meta) = &job.meta {
-        left_stats.push(format!("{} files", meta.file_count));
-        left_stats.push(fmt::bytes(meta.file_size));
-        left_stats.push(format!("expires {}", fmt::expiry(meta.expires_at)));
+        if let Some(ref sel) = job.selected_files {
+            left_stats.push(format!("{} of {} files", sel.len(), meta.file_count));
+        } else {
+            left_stats.push(format!("{} files", meta.file_count));
+        }
+        left_stats.push(fmt::bytes(
+            job.bytes_total
+                .filter(|_| job.selected_files.is_some())
+                .unwrap_or(meta.file_size),
+        ));
+        let exp_str = fmt::expiry(meta.expires_at);
+        match fmt::expiry_urgency(meta.expires_at) {
+            fmt::ExpiryUrgency::Urgent => {
+                let txt = if exp_str == "expired" {
+                    "expired".to_string()
+                } else {
+                    format!("expires {exp_str}")
+                };
+                expiry_badge = Some(("badge-err", txt));
+            }
+            fmt::ExpiryUrgency::Soon => {
+                expiry_badge = Some(("badge-warn", format!("expires {exp_str}")));
+            }
+            fmt::ExpiryUrgency::Normal => {
+                left_stats.push(format!("expires {exp_str}"));
+            }
+        }
         if let Some(ext) = &job.extract_report {
             left_stats.push(format!(
                 "{} extracted · {} deduped · {} renamed",
@@ -1091,10 +1280,15 @@ fn JobCard(job: TransferJob) -> Element {
         } else if !job.file_outcomes.is_empty() {
             let ok_n = job.ok_files();
             let fail_n = job.failed_files();
+            let expected_n = job
+                .selected_files
+                .as_ref()
+                .map(|s| s.len() as u64)
+                .unwrap_or(meta.file_count);
             if fail_n > 0 {
-                left_stats.push(format!("{ok_n}/{} ok · {fail_n} failed", meta.file_count));
+                left_stats.push(format!("{ok_n}/{expected_n} ok · {fail_n} failed"));
             } else {
-                left_stats.push(format!("{ok_n}/{} files", meta.file_count));
+                left_stats.push(format!("{ok_n}/{expected_n} files"));
             }
         }
 
@@ -1135,13 +1329,54 @@ fn JobCard(job: TransferJob) -> Element {
     let mut app_retry_card = app.clone();
     let mut app_cancel_card = app.clone();
     let dest_for_open = job.dest_path.clone();
-    let input_for_dl = job.input.clone();
     let is_inspected = matches!(job.stage, JobStage::Inspected);
     let is_active = job.stage.is_active();
     let is_retryable = matches!(
         job.stage,
         JobStage::Failed { .. } | JobStage::Incomplete { .. } | JobStage::Cancelled
     );
+
+    let current_mode = *app.mode.read();
+    let partial_allowed = current_mode == DownloadMode::Direct;
+    let total_files = job.files.len();
+    let selected_count = job
+        .files
+        .iter()
+        .filter(|f| job.inspected_selection.contains(&f.path))
+        .count();
+    let selected_bytes: u64 = job
+        .files
+        .iter()
+        .filter(|f| job.inspected_selection.contains(&f.path))
+        .map(|f| f.size)
+        .sum();
+    let inspect_dl_disabled =
+        is_inspected && partial_allowed && total_files > 0 && selected_count == 0;
+    let inspect_dl_label = if partial_allowed && total_files > 0 && selected_count < total_files {
+        format!(
+            "Download {selected_count}/{total_files} ({})",
+            fmt::bytes(selected_bytes)
+        )
+    } else {
+        "Download".to_string()
+    };
+
+    let needle = job.file_filter.trim().to_ascii_lowercase();
+    let filtered_files: Vec<(usize, &rakuten_drive::api::FileEntry)> = if is_inspected {
+        job.files
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| needle.is_empty() || f.path.to_ascii_lowercase().contains(&needle))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let filtered_total = filtered_files.len();
+    let mut filter_focused = use_signal(|| false);
+    let mut app_filter = app.clone();
+    let mut app_sel_all = app.clone();
+    let mut app_sel_none = app.clone();
+    let selected_set: HashSet<String> = job.inspected_selection.clone();
 
     rsx! {
         div { class: "job-card",
@@ -1151,6 +1386,9 @@ fn JobCard(job: TransferJob) -> Element {
                     span { class: "job-code", "{code_label}" }
                 }
                 span { class: "flag-pill", "{mode_tag}" }
+                if let Some((exp_cls, exp_txt)) = expiry_badge {
+                    span { class: "badge {exp_cls}", "{exp_txt}" }
+                }
                 div { class: "job-actions",
                     span { class: "badge {badge_cls}",
                         if is_spin {
@@ -1163,10 +1401,11 @@ fn JobCard(job: TransferJob) -> Element {
                             small: true,
                             kind: BtnKind::Primary,
                             icon: Some("download"),
+                            disabled: inspect_dl_disabled,
                             onclick: move |_| {
-                                app_dl_card.download_links(vec![input_for_dl.clone()], false);
+                                app_dl_card.download_inspected_job(id);
                             },
-                            "Download"
+                            "{inspect_dl_label}"
                         }
                     }
                     if is_retryable {
@@ -1262,6 +1501,85 @@ fn JobCard(job: TransferJob) -> Element {
                                         span { class: "file-seq", "#{num}" }
                                         span { class: "file-path", "{res.path}" }
                                         span { class: if is_fail { "file-err" } else { "file-note" }, "{note}" }
+                                    }
+                                }
+                            }
+                        }
+                    } else if is_inspected && !job.files.is_empty() {
+                        div { class: "inspect-bar",
+                            input {
+                                class: "input mono inspect-filter",
+                                class: if filter_focused() { "focused" },
+                                r#type: "text",
+                                value: "{job.file_filter}",
+                                placeholder: "Filter files…",
+                                onfocus: move |_| filter_focused.set(true),
+                                onfocusout: move |_| filter_focused.set(false),
+                                oninput: move |evt| app_filter.set_inspected_filter(id, evt.value()),
+                            }
+                            Btn {
+                                small: true,
+                                kind: BtnKind::Ghost,
+                                disabled: !partial_allowed,
+                                onclick: move |_| app_sel_all.select_inspected_matching(id, true),
+                                if needle.is_empty() { "Select all" } else { "Select matching" }
+                            }
+                            Btn {
+                                small: true,
+                                kind: BtnKind::Ghost,
+                                disabled: !partial_allowed,
+                                onclick: move |_| app_sel_none.select_inspected_matching(id, false),
+                                if needle.is_empty() { "None" } else { "Deselect matching" }
+                            }
+                            span { class: "inspect-summary",
+                                "{selected_count}/{total_files} selected · {fmt::bytes(selected_bytes)}"
+                            }
+                        }
+                        if !partial_allowed {
+                            div { class: "inspect-hint",
+                                "Switch to Files (Fast) to pick individual files (ZIP modes always download the full archive)."
+                            }
+                        }
+                        for (idx, f) in filtered_files.into_iter().take(200) {
+                            {
+                                let num = idx + 1;
+                                let sz = fmt::bytes(f.size);
+                                let fpath = f.path.clone();
+                                let fpath_cb = fpath.clone();
+                                let checked = !partial_allowed || selected_set.contains(&fpath);
+                                let mut app_row = app.clone();
+                                let mut app_cb = app.clone();
+                                rsx! {
+                                    div {
+                                        class: "file-row",
+                                        class: if partial_allowed { "selectable" },
+                                        class: if !checked { "dimmed" },
+                                        key: "f-{idx}",
+                                        onclick: move |_| {
+                                            if partial_allowed {
+                                                app_row.toggle_inspected_file(id, &fpath);
+                                            }
+                                        },
+                                        CheckBox {
+                                            checked,
+                                            disabled: !partial_allowed,
+                                            ontoggle: Callback::new(move |_| {
+                                                app_cb.toggle_inspected_file(id, &fpath_cb);
+                                            }),
+                                        }
+                                        span { class: "file-seq", "#{num}" }
+                                        span { class: "file-path", "{f.path}" }
+                                        span { class: "file-note", "{sz}" }
+                                    }
+                                }
+                            }
+                        }
+                        if filtered_total > 200 {
+                            {
+                                let extra = filtered_total - 200;
+                                rsx! {
+                                    div { class: "files-more",
+                                        "+{extra} more matching files — use filter to narrow"
                                     }
                                 }
                             }

@@ -5,7 +5,7 @@
 //! download or verification rules, and maps errors to the CLI's distinct
 //! failure classes.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -149,6 +149,12 @@ pub struct TransferJob {
     pub speed_bps: u64,
     pub eta_secs: Option<u64>,
     pub expanded: bool,
+    /// Optional subset of file paths selected for per-file download (`None` = all files).
+    pub selected_files: Option<Vec<String>>,
+    /// Checked file paths while reviewing an `Inspected` card.
+    pub inspected_selection: HashSet<String>,
+    /// Case-insensitive filename filter on an `Inspected` card.
+    pub file_filter: String,
 }
 
 impl TransferJob {
@@ -259,6 +265,7 @@ pub struct PendingJob {
     pub mode: DownloadMode,
     pub concurrency: usize,
     pub inspect_only: bool,
+    pub selected_files: Option<Vec<String>>,
 }
 
 pub struct RunningJob {
@@ -285,10 +292,13 @@ pub struct App {
     pub concurrency: Signal<usize>,
     pub max_concurrent_transfers: Signal<usize>,
     pub quiet: Signal<bool>,
+    pub notify: Signal<bool>,
+    pub window_focused: Signal<bool>,
     pub scale: Signal<f32>,
     pub jobs: Signal<Vec<TransferJob>>,
     pub history: Signal<Vec<HistoryEntry>>,
     pub history_open: Signal<bool>,
+    pub settings_open: Signal<bool>,
     pub busy: Signal<Option<BusyMode>>,
     pub toasts: Signal<Vec<Toast>>,
     pub tx: mpsc::UnboundedSender<UiEvent>,
@@ -309,6 +319,7 @@ impl App {
             concurrency: *self.concurrency.peek(),
             max_concurrent_transfers: *self.max_concurrent_transfers.peek(),
             quiet: *self.quiet.peek(),
+            notify: *self.notify.peek(),
         };
         prefs::save(&p);
     }
@@ -332,6 +343,17 @@ impl App {
     pub fn set_quiet(&mut self, q: bool) {
         self.quiet.set(q);
         self.persist_prefs();
+    }
+
+    pub fn set_notify(&mut self, n: bool) {
+        self.notify.set(n);
+        self.persist_prefs();
+    }
+
+    pub fn set_window_focused(&mut self, focused: bool) {
+        if *self.window_focused.peek() != focused {
+            self.window_focused.set(focused);
+        }
     }
 
     pub fn set_out_dir(&mut self, dir: String) {
@@ -436,6 +458,86 @@ impl App {
         if let Some(job) = self.jobs.write().iter_mut().find(|j| j.id == id) {
             job.expanded = !job.expanded;
         }
+    }
+
+    pub fn toggle_inspected_file(&mut self, id: u64, path: &str) {
+        if let Some(job) = self.jobs.write().iter_mut().find(|j| j.id == id) {
+            if !job.inspected_selection.remove(path) {
+                job.inspected_selection.insert(path.to_string());
+            }
+        }
+    }
+
+    pub fn set_inspected_filter(&mut self, id: u64, filter: String) {
+        if let Some(job) = self.jobs.write().iter_mut().find(|j| j.id == id) {
+            job.file_filter = filter;
+        }
+    }
+
+    /// Select or deselect all files matching the current filter on an `Inspected` card
+    /// (or all files when the filter is empty).
+    pub fn select_inspected_matching(&mut self, id: u64, select: bool) {
+        if let Some(job) = self.jobs.write().iter_mut().find(|j| j.id == id) {
+            let needle = job.file_filter.trim().to_ascii_lowercase();
+            for f in &job.files {
+                if needle.is_empty() || f.path.to_ascii_lowercase().contains(&needle) {
+                    if select {
+                        job.inspected_selection.insert(f.path.clone());
+                    } else {
+                        job.inspected_selection.remove(&f.path);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Start downloading an `Inspected` job card. In `Files (Fast)` mode, respects any
+    /// partial selection; in ZIP modes, always downloads the full archive.
+    pub fn download_inspected_job(&mut self, id: u64) {
+        let mode = *self.mode.peek();
+        let spec = self.jobs.peek().iter().find(|j| j.id == id).map(|j| {
+            let total = j.files.len();
+            let chosen: Vec<String> = j
+                .files
+                .iter()
+                .filter(|f| j.inspected_selection.contains(&f.path))
+                .map(|f| f.path.clone())
+                .collect();
+            (j.input.clone(), total, chosen)
+        });
+        let Some((input, total, chosen)) = spec else {
+            return;
+        };
+
+        let selected_files = if mode == DownloadMode::Direct && total > 0 {
+            if chosen.is_empty() {
+                return;
+            }
+            if chosen.len() < total {
+                Some(chosen)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let concurrency = (*self.concurrency.peek()).clamp(1, 64);
+        let out_raw = self.out_dir.peek().trim().to_string();
+        let out_path = if out_raw.is_empty() {
+            PathBuf::from(".")
+        } else {
+            PathBuf::from(&out_raw)
+        };
+        self.persist_prefs();
+        self.enqueue_jobs(
+            vec![input],
+            out_path,
+            mode,
+            concurrency,
+            false,
+            selected_files,
+        );
     }
 
     pub fn clear_finished(&mut self) {
@@ -555,12 +657,13 @@ impl App {
         mode: DownloadMode,
         concurrency: usize,
         inspect_only: bool,
+        selected_files: Option<Vec<String>>,
     ) {
         if links.is_empty() {
             self.toast(
                 ToastKind::Info,
                 "No share links entered",
-                Some("Paste one or more rakuten-drive.com links or load a links file.".into()),
+                Some("Paste one or more share links or load a links file.".into()),
             );
             return;
         }
@@ -579,6 +682,7 @@ impl App {
                 mode,
                 concurrency,
                 inspect_only,
+                selected_files: selected_files.clone(),
             });
             new_jobs.push(TransferJob {
                 id,
@@ -598,6 +702,9 @@ impl App {
                 speed_bps: 0,
                 eta_secs: None,
                 expanded: inspect_only || !quiet,
+                selected_files: selected_files.clone(),
+                inspected_selection: HashSet::new(),
+                file_filter: String::new(),
             });
         }
 
@@ -640,7 +747,7 @@ impl App {
             PathBuf::from(&out_raw)
         };
         self.persist_prefs();
-        self.enqueue_jobs(links, out_path, mode, concurrency, inspect_only);
+        self.enqueue_jobs(links, out_path, mode, concurrency, inspect_only, None);
     }
 
     /// Retry a failed, incomplete, or cancelled job card with its original parameters.
@@ -652,13 +759,21 @@ impl App {
                 j.mode,
                 j.concurrency,
                 j.inspect_only,
+                j.selected_files.clone(),
             )
         });
-        let Some((input, out_dir, mode, concurrency, inspect_only)) = spec else {
+        let Some((input, out_dir, mode, concurrency, inspect_only, selected_files)) = spec else {
             return;
         };
         self.jobs.write().retain(|j| j.id != id);
-        self.enqueue_jobs(vec![input], out_dir, mode, concurrency, inspect_only);
+        self.enqueue_jobs(
+            vec![input],
+            out_dir,
+            mode,
+            concurrency,
+            inspect_only,
+            selected_files,
+        );
     }
 
     /// Re-download a transfer from the persisted History section.
@@ -674,7 +789,14 @@ impl App {
         } else {
             entry.out_dir
         };
-        self.enqueue_jobs(vec![entry.input], out_dir, entry.mode, concurrency, false);
+        self.enqueue_jobs(
+            vec![entry.input],
+            out_dir,
+            entry.mode,
+            concurrency,
+            false,
+            None,
+        );
     }
 
     /// Launch either an Inspect pass (`inspect_only = true`) or a full Download batch
@@ -729,11 +851,42 @@ impl RateWindow {
     }
 }
 
+/// Compute `(active_count, overall_pct, total_bps)` across all currently active jobs.
+pub fn aggregate_active_progress(jobs: &[TransferJob]) -> (usize, Option<u32>, u64) {
+    let mut active = 0usize;
+    let mut total_bps = 0u64;
+    let mut frac_sum = 0.0f64;
+    let mut frac_count = 0usize;
+    for j in jobs {
+        if j.stage.is_active() {
+            active += 1;
+            total_bps = total_bps.saturating_add(j.speed_bps);
+            if matches!(j.stage, JobStage::Downloading) {
+                frac_sum += j.progress_fraction();
+                frac_count += 1;
+            }
+        }
+    }
+    let pct = if frac_count > 0 {
+        Some(
+            ((frac_sum / frac_count as f64) * 100.0)
+                .round()
+                .clamp(0.0, 100.0) as u32,
+        )
+    } else {
+        None
+    };
+    (active, pct, total_bps)
+}
+
 /// Drain `UiEvent`s from worker tasks on the Dioxus UI thread, coalescing queued bursts
 /// into a single signal mutation per poll.
 pub fn spawn_drain(mut app: App, mut rx: mpsc::UnboundedReceiver<UiEvent>) {
     spawn_forever(async move {
         let mut rates: HashMap<u64, RateWindow> = HashMap::new();
+        let mut wave_ok: usize = 0;
+        let mut wave_fail: usize = 0;
+        let mut wave_single_title: Option<String> = None;
         while let Some(first) = rx.recv().await {
             let mut batch = vec![first];
             while let Ok(ev) = rx.try_recv() {
@@ -769,6 +922,14 @@ pub fn spawn_drain(mut app: App, mut rx: mpsc::UnboundedReceiver<UiEvent>) {
                         }
                         UiEvent::FilesListed { id, files } => {
                             if let Some(j) = jobs.iter_mut().find(|j| j.id == id) {
+                                if j.inspect_only {
+                                    j.inspected_selection =
+                                        files.iter().map(|f| f.path.clone()).collect();
+                                } else if j.selected_files.is_some()
+                                    && j.mode == DownloadMode::Direct
+                                {
+                                    j.bytes_total = Some(files.iter().map(|f| f.size).sum());
+                                }
                                 j.files = files;
                             }
                         }
@@ -852,6 +1013,21 @@ pub fn spawn_drain(mut app: App, mut rx: mpsc::UnboundedReceiver<UiEvent>) {
                                 j.extract_report = extract;
 
                                 if !j.inspect_only {
+                                    match &j.stage {
+                                        JobStage::Done => {
+                                            wave_ok += 1;
+                                            if wave_ok + wave_fail == 1 {
+                                                wave_single_title = Some(j.display_title());
+                                            }
+                                        }
+                                        JobStage::Incomplete { .. } | JobStage::Failed { .. } => {
+                                            wave_fail += 1;
+                                            if wave_ok + wave_fail == 1 {
+                                                wave_single_title = Some(j.display_title());
+                                            }
+                                        }
+                                        _ => {}
+                                    }
                                     if let Some((status, detail)) = history_status_for(&j.stage) {
                                         let code = j
                                             .meta
@@ -901,12 +1077,48 @@ pub fn spawn_drain(mut app: App, mut rx: mpsc::UnboundedReceiver<UiEvent>) {
                     }
                 }
                 app.pump_queue();
-                if any_download_error && app.busy.peek().is_none() && !*app.quiet.peek() {
-                    app.toast(
-                        ToastKind::Error,
-                        "Transfer finished with errors",
-                        Some("Check transfer cards for details.".into()),
-                    );
+                if app.busy.peek().is_none() {
+                    if any_download_error && !*app.quiet.peek() {
+                        app.toast(
+                            ToastKind::Error,
+                            "Transfer finished with errors",
+                            Some("Check transfer cards for details.".into()),
+                        );
+                    }
+                    let total_done = wave_ok + wave_fail;
+                    if total_done > 0 {
+                        if *app.notify.peek() && !*app.quiet.peek() && !*app.window_focused.peek() {
+                            let (title, body) = if total_done == 1 {
+                                let name = wave_single_title
+                                    .take()
+                                    .unwrap_or_else(|| "Transfer".into());
+                                if wave_fail == 0 {
+                                    ("raku-rs · Download complete".to_string(), name)
+                                } else {
+                                    ("raku-rs · Download failed".to_string(), name)
+                                }
+                            } else if wave_fail == 0 {
+                                (
+                                    "raku-rs · Downloads complete".to_string(),
+                                    format!("{wave_ok} transfers finished"),
+                                )
+                            } else if wave_ok == 0 {
+                                (
+                                    "raku-rs · Downloads failed".to_string(),
+                                    format!("{wave_fail} transfers failed"),
+                                )
+                            } else {
+                                (
+                                    "raku-rs · Downloads finished".to_string(),
+                                    format!("{wave_ok} succeeded, {wave_fail} failed"),
+                                )
+                            };
+                            crate::platform::send_notification(&title, &body);
+                        }
+                        wave_ok = 0;
+                        wave_fail = 0;
+                        wave_single_title = None;
+                    }
                 }
             }
         }
@@ -971,6 +1183,7 @@ async fn run_single_job_worker(
         &job.out_dir,
         job.mode,
         job.inspect_only,
+        job.selected_files.as_deref(),
         &tx,
     );
     tokio::select! {
@@ -995,6 +1208,7 @@ async fn process_single_job(
     out_dir: &PathBuf,
     mode: DownloadMode,
     inspect_only: bool,
+    selected_files: Option<&[String]>,
     tx: &mpsc::UnboundedSender<UiEvent>,
 ) {
     let _ = tx.send(UiEvent::Stage {
@@ -1057,7 +1271,7 @@ async fn process_single_job(
                 id,
                 stage: JobStage::Listing,
             });
-            let files = match list_all(api, &meta).await {
+            let mut files = match list_all(api, &meta).await {
                 Ok(f) => f,
                 Err(e) => {
                     let _ = tx.send(UiEvent::Finished {
@@ -1072,6 +1286,10 @@ async fn process_single_job(
                     return;
                 }
             };
+            if let Some(chosen) = selected_files {
+                let wanted: HashSet<&str> = chosen.iter().map(String::as_str).collect();
+                files.retain(|f| wanted.contains(f.path.as_str()));
+            }
             let _ = tx.send(UiEvent::FilesListed {
                 id,
                 files: files.clone(),

@@ -670,3 +670,123 @@ async fn failed_job_can_be_retried_and_records_history() {
     assert_eq!(history::load().len(), 1);
     assert!(h.text().contains("History (1)"));
 }
+
+#[tokio::test]
+async fn inspect_selective_download_filters_and_downloads_subset_only() {
+    let server = MockServer::start().await;
+    let code = "SELCODE1";
+    mount_transfer(
+        &server,
+        code,
+        &[
+            ("photos/a.jpg", b"aaa" as &[u8]),
+            ("photos/b.jpg", b"bbbb"),
+            ("docs/readme.txt", b"hello"),
+        ],
+    )
+    .await;
+
+    let out = tempfile::tempdir().unwrap();
+    let mut h = Harness::new(
+        server.uri(),
+        StartupArgs {
+            out: Some(PathBuf::from(out.path())),
+            ..Default::default()
+        },
+    );
+    h.set_input("#links-input", code);
+    h.click_button("Inspect");
+    h.wait_text("Inspected").await;
+
+    let job_id = h.app().jobs.peek()[0].id;
+    assert_eq!(h.app().jobs.peek()[0].inspected_selection.len(), 3);
+
+    // Filter to ".jpg" and deselect matching files -> only docs/readme.txt remains selected.
+    h.app().set_inspected_filter(job_id, ".jpg".into());
+    h.app().select_inspected_matching(job_id, false);
+    h.pump();
+    assert_eq!(h.app().jobs.peek()[0].inspected_selection.len(), 1);
+    assert!(h.text().contains("Download 1/3 (5 B)"));
+
+    // Switching to ZIP mode disables partial selection and shows the inline hint.
+    h.app().set_mode(DownloadMode::ZipExtract);
+    h.pump();
+    assert!(h
+        .text()
+        .contains("Switch to Files (Fast) to pick individual files"));
+
+    // Switch back to Files (Fast) and download only the 1 selected file.
+    h.app().set_mode(DownloadMode::Direct);
+    h.pump();
+    h.app().download_inspected_job(job_id);
+    h.wait_text("Batch OK (exit 0)").await;
+
+    assert!(out.path().join(format!("{code}/docs/readme.txt")).exists());
+    assert!(!out.path().join(format!("{code}/photos/a.jpg")).exists());
+    assert!(!out.path().join(format!("{code}/photos/b.jpg")).exists());
+}
+
+#[tokio::test]
+async fn desktop_notifications_respect_focus_notify_and_quiet() {
+    let server = MockServer::start().await;
+    let code = "NOTIF1";
+    mount_transfer(&server, code, &[("a.txt", b"ok" as &[u8])]).await;
+
+    let out = tempfile::tempdir().unwrap();
+    let mut h = Harness::new(
+        server.uri(),
+        StartupArgs {
+            out: Some(PathBuf::from(out.path())),
+            ..Default::default()
+        },
+    );
+    let _ = crate::platform::take_captured_notifications();
+
+    // 1. Focused window -> suppressed.
+    h.app().set_window_focused(true);
+    h.set_input("#links-input", code);
+    h.click_button("Download");
+    h.wait_text("Batch OK (exit 0)").await;
+    assert!(crate::platform::take_captured_notifications().is_empty());
+
+    // 2. Unfocused window + notify on + quiet off -> fires once.
+    h.app().set_window_focused(false);
+    h.click_button("Download");
+    h.wait_text("History (2)").await;
+    let notifs = crate::platform::take_captured_notifications();
+    assert_eq!(notifs.len(), 1);
+    assert!(notifs[0].0.contains("raku-rs"));
+
+    // 3. Unfocused window + quiet on -> suppressed.
+    h.app().set_quiet(true);
+    h.click_button("Download");
+    h.wait_text("History (3)").await;
+    assert!(crate::platform::take_captured_notifications().is_empty());
+}
+
+#[tokio::test]
+async fn settings_drawer_opens_edits_prefs_and_closes() {
+    let server = MockServer::start().await;
+    let mut h = Harness::new(server.uri(), StartupArgs::default());
+
+    assert!(h.query_all("#settings-drawer").is_empty());
+    assert!(h.text().contains("8 files · 2× queue"));
+
+    // Open drawer via topbar Settings button.
+    h.click_button("Settings");
+    assert!(!h.query_all("#settings-drawer").is_empty());
+
+    // Adjust Max Transfers and Quiet inside the drawer.
+    let mt_inc = h.query("#max-transfers-inc");
+    h.click(mt_inc);
+    assert_eq!(*h.app().max_concurrent_transfers.peek(), 3);
+
+    let quiet = h.query("#quiet-toggle");
+    h.click(quiet);
+    assert!(*h.app().quiet.peek());
+    assert!(h.text().contains("8 files · 3× queue · Quiet"));
+
+    // Close drawer via Close button.
+    h.click_button("Close");
+    assert!(h.query_all("#settings-drawer").is_empty());
+}

@@ -85,3 +85,82 @@ pub fn open_in_file_manager(path: &Path) -> Result<(), String> {
         Err(e) => Err(format!("{}: {e}", target.display())),
     }
 }
+
+#[cfg(test)]
+static CAPTURED_NOTIFICATIONS: std::sync::Mutex<Vec<(String, String)>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub fn take_captured_notifications() -> Vec<(String, String)> {
+    std::mem::take(&mut *CAPTURED_NOTIFICATIONS.lock().expect("notif lock"))
+}
+
+/// Send a best-effort desktop notification using native OS tools (no C/D-Bus crate deps).
+pub fn send_notification(title: &str, body: &str) {
+    #[cfg(test)]
+    {
+        CAPTURED_NOTIFICATIONS
+            .lock()
+            .expect("notif lock")
+            .push((title.to_string(), body.to_string()));
+    }
+
+    #[cfg(not(test))]
+    {
+        let title = title.to_string();
+        let body = body.to_string();
+        std::thread::spawn(move || {
+            #[cfg(target_os = "macos")]
+            {
+                let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+                let script = format!(
+                    "display notification \"{}\" with title \"{}\"",
+                    esc(&body),
+                    esc(&title)
+                );
+                let _ = std::process::Command::new("osascript")
+                    .args(["-e", &script])
+                    .status();
+            }
+
+            #[cfg(target_os = "windows")]
+            {
+                let esc = |s: &str| s.replace('\'', "''");
+                let ps = format!(
+                    "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; \
+                     $xml = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); \
+                     $texts = $xml.GetElementsByTagName('text'); \
+                     $texts.Item(0).AppendChild($xml.CreateTextNode('{}')) > $null; \
+                     $texts.Item(1).AppendChild($xml.CreateTextNode('{}')) > $null; \
+                     $toast = [Windows.UI.Notifications.ToastNotification]::new($xml); \
+                     [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('raku-rs').Show($toast)",
+                    esc(&title),
+                    esc(&body)
+                );
+                let _ = std::process::Command::new("powershell")
+                    .args([
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-WindowStyle",
+                        "Hidden",
+                        "-Command",
+                        &ps,
+                    ])
+                    .status();
+            }
+
+            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+            {
+                let _ = std::process::Command::new("notify-send")
+                    .args([
+                        "--app-name=raku-rs",
+                        "--icon=rakuten-ui",
+                        "--",
+                        &title,
+                        &body,
+                    ])
+                    .status();
+            }
+        });
+    }
+}

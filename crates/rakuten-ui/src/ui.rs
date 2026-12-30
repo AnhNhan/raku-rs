@@ -57,6 +57,21 @@ pub fn Icon(name: &'static str, #[props(default = 16)] size: u32) -> Element {
             "M14 11v6",
         ],
         "retry" => &["M1 4v6h6", "M3.51 15a9 9 0 1 0 2.13-9.36L1 10"],
+        "bell" => &[
+            "M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9",
+            "M13.73 21a2 2 0 0 1-3.46 0",
+        ],
+        "bell-off" => &[
+            "M13.73 21a2 2 0 0 1-3.46 0",
+            "M18.63 13A17.89 17.89 0 0 1 18 8",
+            "M6.26 6.26A5.86 5.86 0 0 0 6 8c0 7-3 9-3 9h14",
+            "M18 8a6 6 0 0 0-9.33-5",
+            "M1 1l22 22",
+        ],
+        "settings" => &[
+            "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z",
+            "M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z",
+        ],
         _ => &["M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z"],
     };
     rsx! {
@@ -180,15 +195,23 @@ pub fn Btn(
 
 /// Custom checkbox avoiding Blitz's unstyled native white `<input type="checkbox">` box.
 #[component]
-pub fn CheckBox(checked: bool, ontoggle: Callback<bool>) -> Element {
+pub fn CheckBox(
+    checked: bool,
+    #[props(default)] disabled: bool,
+    ontoggle: Callback<bool>,
+) -> Element {
     rsx! {
         button {
             class: "checkbox",
             class: if checked { "on" },
+            class: if disabled { "disabled" },
             r#type: "button",
+            disabled,
             onclick: move |evt| {
                 evt.stop_propagation();
-                ontoggle.call(!checked);
+                if !disabled {
+                    ontoggle.call(!checked);
+                }
             },
             if checked {
                 Icon { name: "check", size: 11 }

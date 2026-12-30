@@ -109,6 +109,59 @@ pub fn middle(s: &str, max_chars: usize) -> String {
     out
 }
 
+/// Urgency level for a share link's expiration timestamp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpiryUrgency {
+    Normal,
+    /// Expires in less than 24 hours.
+    Soon,
+    /// Expires in less than 1 hour, or already expired.
+    Urgent,
+}
+
+/// Classify how soon an `expires_at` unix timestamp is.
+pub fn expiry_urgency(expires_at: i64) -> ExpiryUrgency {
+    if expires_at <= 0 {
+        return ExpiryUrgency::Normal;
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let diff = expires_at - now;
+    if diff <= 3600 {
+        ExpiryUrgency::Urgent
+    } else if diff < 86_400 {
+        ExpiryUrgency::Soon
+    } else {
+        ExpiryUrgency::Normal
+    }
+}
+
+/// Build the OS window title reflecting active download progress and aggregate speed.
+pub fn window_title_for_progress(
+    app_name: &str,
+    active: usize,
+    overall_pct: Option<u32>,
+    total_bps: u64,
+) -> String {
+    if active == 0 {
+        return app_name.to_string();
+    }
+    let mut parts = Vec::new();
+    if let Some(pct) = overall_pct {
+        parts.push(format!("{pct}%"));
+    }
+    if total_bps > 0 {
+        parts.push(rate(total_bps));
+    }
+    if parts.is_empty() {
+        format!("Downloading… — {app_name}")
+    } else {
+        format!("{} — {app_name}", parts.join(" · "))
+    }
+}
+
 /// Format an `expires_at` unix timestamp into a concise relative string.
 pub fn expiry(expires_at: i64) -> String {
     if expires_at <= 0 {
@@ -237,5 +290,28 @@ mod tests {
             "single/photo.jpg"
         );
         assert_eq!(clean_transfer_title(None, 10, "CODE"), "CODE");
+    }
+
+    #[test]
+    fn expiry_urgency_and_window_title() {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        assert_eq!(expiry_urgency(0), ExpiryUrgency::Normal);
+        assert_eq!(expiry_urgency(now + 100_000), ExpiryUrgency::Normal);
+        assert_eq!(expiry_urgency(now + 12 * 3600), ExpiryUrgency::Soon);
+        assert_eq!(expiry_urgency(now + 1800), ExpiryUrgency::Urgent);
+        assert_eq!(expiry_urgency(now - 60), ExpiryUrgency::Urgent);
+
+        assert_eq!(window_title_for_progress("raku-rs", 0, None, 0), "raku-rs");
+        assert_eq!(
+            window_title_for_progress("raku-rs", 1, Some(42), 1024 * 1024),
+            "42% · 1.0 MiB/s — raku-rs"
+        );
+        assert_eq!(
+            window_title_for_progress("raku-rs", 2, None, 0),
+            "Downloading… — raku-rs"
+        );
     }
 }
