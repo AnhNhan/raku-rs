@@ -197,17 +197,21 @@ input, textarea { font-family: var(--body); color: var(--text); }
 }
 
 .input {
-    background: var(--input);
-    border: 1px solid #33415c;
+    background: var(--bg0);
+    border: 1px solid transparent;
     border-radius: 0.5625rem;
     padding: 0.5rem 0.75rem;
     font-size: 0.8125rem;
     color: var(--text);
     outline: none;
     width: 100%;
-    transition: border-color 0.14s ease, box-shadow 0.14s ease;
+    transition: border-color 0.14s ease, background-color 0.14s ease, box-shadow 0.14s ease;
+}
+.input:hover {
+    background: #0d1119;
 }
 .input.focused {
+    background: var(--input);
     border-color: var(--accent);
     box-shadow: 0 0 0 0.1875rem var(--accent-soft);
 }
@@ -500,6 +504,7 @@ textarea.input {
 .inspect-filter {
     flex: 1;
     min-width: 10rem;
+    background: var(--bg1);
     padding: 0.25rem 0.5rem;
     font-size: 0.75rem;
     border-radius: 0.4375rem;
