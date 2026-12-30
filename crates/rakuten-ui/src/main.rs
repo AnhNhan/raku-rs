@@ -808,7 +808,7 @@ fn ControlsPanel() -> Element {
 
     let mode_hint = match mode_val {
         DownloadMode::Direct => {
-            "Downloads individual files in parallel directly to disk and checks each file's size."
+            "Skips the server ZIP and downloads each individual file in parallel as listed on the website, checking every file's size."
         }
         DownloadMode::ZipExtract => {
             "Streams the server ZIP, unzips on the fly (no temp file), verifies CRC-32 checksums, and deduplicates entries."
