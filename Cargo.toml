@@ -37,7 +37,7 @@ toml = "0.9"
 thiserror = "2"
 
 # Archive extraction + content hashing (dedupe / integrity).
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 flate2 = "1"
 crc32fast = "1"
 sha2 = "0.10"

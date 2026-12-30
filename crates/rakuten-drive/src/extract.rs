@@ -117,7 +117,7 @@ pub fn extract_zip(zip_path: &Path, out_dir: &Path) -> Result<ExtractReport, Ext
 
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
-        let name = entry.name().to_string();
+        let name = entry.name()?.into_owned();
 
         if entry.is_dir() {
             if let Ok(dest) = safe_join(out_dir, &name) {
