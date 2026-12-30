@@ -106,18 +106,17 @@
             desktopItems = lib.optionals pkgs.stdenv.hostPlatform.isLinux [
               (pkgs.makeDesktopItem {
                 name = "rakuten-ui";
-                desktopName = "Rakuten RS";
+                desktopName = "raku-rs";
                 genericName = "Share-link downloader";
-                comment = "Download Rakuten Drive share links directly to disk";
+                comment = "Unofficial share-link downloader";
                 exec = "rakuten-ui %U";
-                icon = ./crates/rakuten-ui/assets/rakuten-ui.svg;
+                icon = "rakuten-ui";
                 categories = [
                   "Network"
                   "FileTransfer"
                 ];
                 keywords = [
-                  "rakuten"
-                  "drive"
+                  "raku"
                   "download"
                   "share"
                 ];
