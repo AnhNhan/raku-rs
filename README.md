@@ -80,7 +80,7 @@ sudo dnf install ./rakuten-rs-v0.1.0-x86_64.rpm
 
 Download the tarball (`.tar.gz`) or `.zip` from GitHub Releases and verify against `SHA256SUMS.txt`. A static `x86_64-unknown-linux-musl` build is provided for headless servers (`rakuten-rs` + `rakuten-mcp`).
 
-### From source (Rust 1.91+)
+### From source (Rust 1.96+)
 
 ```bash
 # CLI only (pure Rust + rustls, no system GUI libs)

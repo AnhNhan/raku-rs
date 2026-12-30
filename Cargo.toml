@@ -10,9 +10,8 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-# 1.91 is the MSRV floor declared by the Dioxus Native / Blitz renderer stack
-# (blitz-*, stylo_taffy, accesskit_xplat).
-rust-version = "1.91"
+# 1.96 is the MSRV floor required by our current dependency graph.
+rust-version = "1.96"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/AnhNhan/raku-rs"
 

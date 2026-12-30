@@ -19,7 +19,7 @@ env:
 jobs:
   linux-x86_64-gnu:
     runs-on: ubuntu-latest
-    container: rust:1.91-bookworm
+    container: rust:bookworm
     steps:
       - uses: actions/checkout@v5
       - uses: Swatinem/rust-cache@v2
@@ -43,7 +43,7 @@ jobs:
 
   linux-x86_64-musl:
     runs-on: ubuntu-latest
-    container: rust:1.91-bookworm
+    container: rust:bookworm
     steps:
       - uses: actions/checkout@v5
       - uses: Swatinem/rust-cache@v2
@@ -68,7 +68,7 @@ jobs:
 
   linux-aarch64-gnu:
     runs-on: ubuntu-latest
-    container: rust:1.91-bookworm
+    container: rust:bookworm
     env:
       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
       PKG_CONFIG_ALLOW_CROSS: "1"
@@ -105,7 +105,7 @@ jobs:
 
   windows-x86_64:
     runs-on: ubuntu-latest
-    container: rust:1.91-bookworm
+    container: rust:bookworm
     env:
       XWIN_CACHE_DIR: ${{ github.workspace }}/.cache/xwin
       XWIN_ACCEPT_EULA: "1"
