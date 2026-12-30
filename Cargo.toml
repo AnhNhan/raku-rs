@@ -49,10 +49,19 @@ clap = { version = "4", features = ["derive"] }
 dirs = "6"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
+arboard = { version = "3.4", default-features = false, features = ["wayland-data-control"] }
+
+# Test-only: mock HTTP server for unit and headless UI tests.
+wiremock = "0.6"
+tempfile = "3"
 
 # Desktop UI (Dioxus Native / Blitz). `net` stays off so `blitz-net` never drags
 # native-tls/OpenSSL into our rustls-only graph; `data-uri` loads bundled woff2 fonts.
-dioxus-native = { version = "=0.8.0-alpha.4", default-features = false, features = [
+[workspace.dependencies.dioxus-native]
+version = "=0.8.0-alpha.4"
+default-features = false
+features = [
     "accessibility",
     "data-uri",
     "html",
@@ -65,29 +74,22 @@ dioxus-native = { version = "=0.8.0-alpha.4", default-features = false, features
     "apple-font-embolden",
     "prelude",
     "scrollbars",
-] }
-rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
-arboard = { version = "3.4", default-features = false, features = ["wayland-data-control"] }
-
-# Test-only: mock HTTP server for unit and headless UI tests.
-wiremock = "0.6"
-tempfile = "3"
+]
 
 # MCP server SDK (official). default-features off drops chrono
 # (RUSTSEC-2026-0543); transport-io is the stdio server transport.
-rmcp = {
-    version = "3",
-    default-features = false,
-    features = [
-        "base64",
-        "macros",
-        "server",
-        "client",
-        "schemars",
-        "transport-io",
-        "transport-async-rw",
-    ],
-}
+[workspace.dependencies.rmcp]
+version = "3"
+default-features = false
+features = [
+    "base64",
+    "macros",
+    "server",
+    "client",
+    "schemars",
+    "transport-io",
+    "transport-async-rw",
+]
 
 [profile.release]
 lto = "thin"
