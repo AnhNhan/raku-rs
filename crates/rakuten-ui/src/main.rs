@@ -50,8 +50,9 @@ const APP_REPO_URL: &str = "https://github.com/AnhNhan/raku-rs";
 #[derive(Parser, Debug, Default, Clone)]
 #[command(
     name = "rakuten-ui",
-    version,
-    about = "Minimal unofficial desktop UI for downloading public share links"
+    version = rakuten_drive::VERSION_WITH_DISCLAIMER,
+    about = "Minimal unofficial desktop UI for downloading public share links",
+    after_help = rakuten_drive::DISCLAIMER,
 )]
 pub(crate) struct StartupArgs {
     /// Share links (full URL or bare code) to pre-populate.
@@ -418,7 +419,10 @@ pub(crate) fn AppShell(include_fonts: bool) -> Element {
             div { class: "topbar",
                 BrandMark { size: 34 }
                 div {
-                    div { class: "brand-title", "{APP_DISPLAY_NAME}" }
+                    div { class: "brand-title-row",
+                        span { class: "brand-title", "{APP_DISPLAY_NAME}" }
+                        span { class: "brand-ver", "v{rakuten_drive::VERSION}" }
+                    }
                     div { class: "brand-sub", "Unofficial share-link downloader · anonymous · cross-platform" }
                 }
                 div { class: "topbar-right",
@@ -667,9 +671,9 @@ fn SettingsDrawer() -> Element {
                         }
                     }
 
-                    // 4. About
+                    // 4. About & Disclaimer
                     div { class: "drawer-section",
-                        span { class: "drawer-section-title", "About" }
+                        span { class: "drawer-section-title", "About & Disclaimer" }
                         div { class: "about-row",
                             span { class: "about-ver", "{app_ver}" }
                             button {
@@ -688,6 +692,7 @@ fn SettingsDrawer() -> Element {
                                 Icon { name: "link", size: 12 }
                                 span { "github.com/AnhNhan/raku-rs" }
                             }
+                            p { class: "about-disclaimer", "{rakuten_drive::DISCLAIMER}" }
                         }
                     }
                 }

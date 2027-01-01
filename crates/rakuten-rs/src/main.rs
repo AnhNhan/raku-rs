@@ -27,8 +27,9 @@ mod exit {
 #[derive(Parser)]
 #[command(
     name = "rakuten-rs",
-    version,
-    about = "Download Rakuten Drive share links"
+    version = rakuten_drive::VERSION_WITH_DISCLAIMER,
+    about = "Unofficial CLI for downloading public Rakuten Drive share links",
+    after_help = rakuten_drive::DISCLAIMER,
 )]
 struct Cli {
     /// Share links (full URL or bare code). If none, read --links-file or stdin.
@@ -705,6 +706,20 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("expected 3 files"));
+    }
+
+    #[test]
+    fn version_and_help_include_disclaimer() {
+        use clap::CommandFactory;
+        let cmd = Cli::command();
+        let ver = cmd.render_version();
+        assert!(ver.contains(rakuten_drive::VERSION));
+        assert!(ver.contains("Unofficial client"));
+        assert!(ver.contains("solely responsible"));
+
+        let mut cmd_help = Cli::command();
+        let help = cmd_help.render_help().to_string();
+        assert!(help.contains("solely responsible"));
     }
 
     #[tokio::test]

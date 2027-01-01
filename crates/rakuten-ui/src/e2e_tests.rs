@@ -770,11 +770,15 @@ async fn settings_drawer_opens_edits_prefs_and_closes() {
     let mut h = Harness::new(server.uri(), StartupArgs::default());
 
     assert!(h.query_all("#settings-drawer").is_empty());
+    assert!(h.text().contains(&format!("v{}", rakuten_drive::VERSION)));
     assert!(h.text().contains("8 parallel · 2 transfers"));
 
     // Open drawer via topbar Settings button.
     h.click_button("Settings");
     assert!(!h.query_all("#settings-drawer").is_empty());
+    let drawer_text = h.text();
+    assert!(drawer_text.contains("About & Disclaimer"));
+    assert!(drawer_text.contains("solely responsible"));
 
     // Adjust Max Transfers and Quiet inside the drawer.
     let mt_inc = h.query("#max-transfers-inc");

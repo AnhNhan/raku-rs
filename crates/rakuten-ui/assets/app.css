@@ -67,11 +67,23 @@ input, textarea { font-family: var(--body); color: var(--text); }
     flex-shrink: 0;
 }
 
+.brand-title-row {
+    display: flex;
+    align-items: baseline;
+    gap: 0.5rem;
+}
+
 .brand-title {
     font-family: var(--display);
     font-weight: 700;
     font-size: 1.1875rem;
     letter-spacing: 0.01rem;
+}
+
+.brand-ver {
+    font-family: var(--mono);
+    font-size: 0.7188rem;
+    color: var(--faint);
 }
 
 .brand-sub {
@@ -502,6 +514,13 @@ textarea.input {
 .about-ver {
     font-family: var(--mono);
     font-size: 0.75rem;
+    color: var(--muted);
+}
+
+.about-disclaimer {
+    margin: 0.25rem 0 0 0;
+    font-size: 0.7188rem;
+    line-height: 1.45;
     color: var(--muted);
 }
 
