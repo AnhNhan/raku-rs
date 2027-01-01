@@ -376,6 +376,7 @@ async fn startup_cli_flags_hydrate_controls_and_cli_preview() {
         "--links-file".into(),
         links_file.display().to_string(),
         "--quiet".into(),
+        "--skip-existing".into(),
         "CODEC".into(),
     ]);
     assert!(warn.is_none());
@@ -385,6 +386,7 @@ async fn startup_cli_flags_hydrate_controls_and_cli_preview() {
     assert_eq!(*app.mode.peek(), DownloadMode::ZipExtract);
     assert_eq!(*app.concurrency.peek(), 16);
     assert!(*app.quiet.peek());
+    assert!(*app.skip_existing.peek());
     assert!(h.text().contains("3 links"));
 
     let preview = h
@@ -403,6 +405,7 @@ async fn startup_cli_flags_hydrate_controls_and_cli_preview() {
         .attr(h.query("#cli-preview-text"), "title")
         .unwrap_or_default();
     assert!(preview2.contains("--concurrency 16"));
+    assert!(preview2.contains("--skip-existing"));
     assert!(!preview2.contains("--zip"));
 }
 
@@ -790,7 +793,31 @@ async fn settings_drawer_opens_edits_prefs_and_closes() {
     assert!(*h.app().quiet.peek());
     assert!(h.text().contains("8 parallel · 3 transfers · Quiet"));
 
+    // Resume (--skip-existing) toggles independently and shows in the summary pill.
+    let resume = h.query("#skip-existing-toggle");
+    h.click(resume);
+    assert!(*h.app().skip_existing.peek());
+    assert!(h.text().contains("Quiet · Resume"));
+    let preview = h
+        .attr(h.query("#cli-preview-text"), "title")
+        .unwrap_or_default();
+    assert!(preview.contains("--skip-existing"), "{preview}");
+
     // Close drawer via Close button.
     h.click_button("Close");
     assert!(h.query_all("#settings-drawer").is_empty());
+}
+
+#[test]
+fn startup_args_version_and_help_include_disclaimer() {
+    use clap::CommandFactory;
+    let cmd = StartupArgs::command();
+    let ver = cmd.render_version();
+    assert!(ver.contains(rakuten_drive::VERSION));
+    assert!(ver.contains("Unofficial client"));
+    assert!(ver.contains("solely responsible"));
+
+    let mut cmd_help = StartupArgs::command();
+    let help = cmd_help.render_help().to_string();
+    assert!(help.contains("solely responsible"));
 }

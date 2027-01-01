@@ -168,7 +168,7 @@ impl TransferJob {
     pub fn ok_files(&self) -> usize {
         self.file_outcomes
             .iter()
-            .filter(|r| matches!(r.outcome, Outcome::Ok { .. }))
+            .filter(|r| matches!(r.outcome, Outcome::Ok { .. } | Outcome::Skipped { .. }))
             .count()
     }
 
@@ -264,6 +264,8 @@ pub struct PendingJob {
     pub out_dir: PathBuf,
     pub mode: DownloadMode,
     pub concurrency: usize,
+    /// Resume: files already on disk at the expected size are left alone.
+    pub skip_existing: bool,
     pub inspect_only: bool,
     pub selected_files: Option<Vec<String>>,
 }
@@ -292,6 +294,8 @@ pub struct App {
     pub concurrency: Signal<usize>,
     pub max_concurrent_transfers: Signal<usize>,
     pub quiet: Signal<bool>,
+    /// Resume mode (`--skip-existing`).
+    pub skip_existing: Signal<bool>,
     pub notify: Signal<bool>,
     pub window_focused: Signal<bool>,
     pub scale: Signal<f32>,
@@ -319,6 +323,7 @@ impl App {
             concurrency: *self.concurrency.peek(),
             max_concurrent_transfers: *self.max_concurrent_transfers.peek(),
             quiet: *self.quiet.peek(),
+            skip_existing: *self.skip_existing.peek(),
             notify: *self.notify.peek(),
         };
         prefs::save(&p);
@@ -342,6 +347,11 @@ impl App {
 
     pub fn set_quiet(&mut self, q: bool) {
         self.quiet.set(q);
+        self.persist_prefs();
+    }
+
+    pub fn set_skip_existing(&mut self, s: bool) {
+        self.skip_existing.set(s);
         self.persist_prefs();
     }
 
@@ -432,6 +442,9 @@ impl App {
         }
         if parsed.quiet {
             self.quiet.set(true);
+        }
+        if parsed.skip_existing {
+            self.skip_existing.set(true);
         }
     }
 
@@ -669,6 +682,7 @@ impl App {
         }
 
         let quiet = *self.quiet.peek();
+        let skip_existing = *self.skip_existing.peek();
         let incoming_keys: Vec<String> = links.iter().map(|l| link_key(l)).collect();
 
         let mut pending_batch = Vec::with_capacity(links.len());
@@ -681,6 +695,7 @@ impl App {
                 out_dir: out_path.clone(),
                 mode,
                 concurrency,
+                skip_existing,
                 inspect_only,
                 selected_files: selected_files.clone(),
             });
@@ -1171,6 +1186,7 @@ async fn run_single_job_worker(
         api.clone(),
         FetchOptions {
             concurrency: job.concurrency,
+            skip_existing: job.skip_existing,
             ..Default::default()
         },
     );
@@ -1327,13 +1343,15 @@ async fn process_single_job(
             let stage = if report.failed() == 0 {
                 JobStage::Done
             } else {
-                JobStage::Incomplete {
-                    reason: format!(
-                        "{} succeeded, {} failed",
-                        report.succeeded(),
-                        report.failed()
-                    ),
+                let mut reason = format!(
+                    "{} succeeded, {} failed",
+                    report.succeeded(),
+                    report.failed()
+                );
+                if report.skipped() > 0 {
+                    reason = format!("{} skipped, {}", report.skipped(), reason);
                 }
+                JobStage::Incomplete { reason }
             };
             let _ = tx.send(UiEvent::Finished {
                 id,

@@ -8,7 +8,7 @@ Ships three front-ends over the same reusable core (`rakuten-drive`):
 - **`rakuten-ui`** — minimal cross-platform desktop UI built on Dioxus Native (Blitz/Vello, rustls-only, no webview) with single-instance hand-off and desktop launcher integration.
 - **`rakuten-mcp`** — stdio Model Context Protocol (MCP) server exposing `resolve_link`, `list_files`, `download`, and `job_status` to AI-tooling hosts.
 
-> Unofficial client; not affiliated with Rakuten.
+> **Unofficial client** — not affiliated with, endorsed by, or sponsored by Rakuten or Rakuten Drive. See [Disclaimer](#disclaimer).
 
 ---
 
@@ -112,7 +112,16 @@ rakuten-rs --zip https://www.rakuten-drive.com/dl/<CODE>
 # Batch from file or stdin, with machine-readable JSON output
 rakuten-rs --links-file links.txt --json
 cat links.txt | rakuten-rs --quiet
+
+# Resume a partly finished run: files already on disk at their expected size
+# are left untouched, so only the missing/failed ones are fetched
+rakuten-rs --skip-existing --out ~/Downloads https://www.rakuten-drive.com/dl/<CODE>
 ```
+
+Other flags: `--concurrency <N>` (parallel files, default 8) and `--retries <N>`
+(retry attempts per file after the first try, default 3). URL *minting* has its
+own bounded, jittered retry budget inside the core — the transfer service fails
+it intermittently (see [Known server flakiness](#known-server-flakiness)).
 
 **Exit codes** (batch runs return the highest code across links):
 - `0` — OK
@@ -123,16 +132,28 @@ cat links.txt | rakuten-rs --quiet
 - `5` — Password-protected (unsupported)
 - `6` — Network error
 
+### Known server flakiness
+
+Rakuten Drive's private URL-mint endpoints (`view` for per-file, `download/web`
+for the server ZIP) answer intermittently with
+`400 {"error":"403 Forbidden"}` — same request, same file, no pattern, failure
+rates observed live anywhere between 0% and ~70% over stretches of minutes. It
+is a server-side hiccup, not a bad link or a bad file, and it clears on retry:
+the core therefore retries minting (8 attempts, jittered 0.1–4 s backoff, only
+on transient statuses) and surfaces the server's own body in the error text when
+the budget runs out. Files that still fail are reported per-file; re-run with
+`--skip-existing` to fetch only what is missing.
+
 ### Desktop UI (`rakuten-ui`)
 
-Launch from your application menu (**raku-rs**) or terminal. Accepts the same startup flags as the CLI (`LINKS`, `--links-file`, `--out`, `--zip[=raw|extract]`, `--concurrency`, `--quiet`). On Unix, launching a second instance forwards its arguments to the already-open window over a Unix socket in `$XDG_STATE_HOME/rakuten-rs/rakuten-ui.sock`.
+Launch from your application menu (**raku-rs**) or terminal. Accepts the same startup flags as the CLI (`LINKS`, `--links-file`, `--out`, `--zip[=raw|extract]`, `--concurrency`, `--quiet`, `--skip-existing`) — the last one also lives in the Settings drawer as **Resume**. On Unix, launching a second instance forwards its arguments to the already-open window over a Unix socket in `$XDG_STATE_HOME/rakuten-rs/rakuten-ui.sock`.
 
 ### MCP Server (`rakuten-mcp`)
 
 Run `rakuten-mcp` as a stdio MCP server in your client configuration. Exposed tools:
 - `resolve_link` — inspect transfer metadata (file count, size, expiry)
 - `list_files` — list files and relative paths in a share link
-- `download` — start a background download job (`per-file`, `zip`, or `zip-extract`)
+- `download` — start a background download job (`per-file`, `zip`, or `zip-extract`; optional `concurrency`, `skip_existing`)
 - `job_status` — poll progress and completion results
 
 ---
@@ -166,6 +187,14 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 nix build .#checks.x86_64-linux.rakuten-module --no-link
 ```
+
+---
+
+## Disclaimer
+
+This project is an independent, unofficial client and is not affiliated with, endorsed by, or sponsored by Rakuten or Rakuten Drive. All product names and trademarks belong to their respective owners.
+
+You are solely responsible for how you use this software, including ensuring that you have the right to access and download any linked content and that your use complies with applicable laws, copyright regulations, and the Rakuten Drive Terms of Service. This software interacts with undocumented web endpoints that may change or break at any time, and is provided "as is", without warranty of any kind; the authors and contributors assume no liability for misuse, data loss, or any consequences resulting from its use.
 
 ---
 

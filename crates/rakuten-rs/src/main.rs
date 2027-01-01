@@ -47,6 +47,14 @@ struct Cli {
     #[arg(long, default_value_t = 8)]
     concurrency: usize,
 
+    /// Retry attempts per file after the first try (per-file mode).
+    #[arg(long, default_value_t = 3)]
+    retries: u32,
+
+    /// Resume: leave files already on disk at the expected size untouched.
+    #[arg(long)]
+    skip_existing: bool,
+
     /// Read links from a file (one per line).
     #[arg(long)]
     links_file: Option<PathBuf>,
@@ -112,7 +120,8 @@ async fn main() -> ExitCode {
         api.clone(),
         FetchOptions {
             concurrency: cli.concurrency,
-            ..Default::default()
+            retries: cli.retries,
+            skip_existing: cli.skip_existing,
         },
     );
 
@@ -310,6 +319,7 @@ async fn process_link(
                     }
                     match &r.outcome {
                         Outcome::Ok { .. } => eprintln!("  ok {}", r.path),
+                        Outcome::Skipped { .. } => eprintln!("  skipped {}", r.path),
                         Outcome::Failed { error } => {
                             eprintln!("  FAILED {}: {error}", r.path)
                         }
@@ -317,7 +327,16 @@ async fn process_link(
                 })
                 .await;
             if verbose {
-                eprintln!("  {} ok, {} failed", report.succeeded(), report.failed());
+                if report.skipped() > 0 {
+                    eprintln!(
+                        "  {} ok, {} skipped, {} failed",
+                        report.succeeded(),
+                        report.skipped(),
+                        report.failed()
+                    );
+                } else {
+                    eprintln!("  {} ok, {} failed", report.succeeded(), report.failed());
+                }
             }
             let failures: Vec<_> = report
                 .results
@@ -338,6 +357,7 @@ async fn process_link(
                 code,
                 serde_json::json!({
                     "succeeded": report.succeeded(),
+                    "skipped": report.skipped(),
                     "failed": report.failed(),
                     "out_dir": dest.display().to_string(),
                     "failures": failures,
@@ -381,7 +401,7 @@ fn zip_stream_error_code(e: &ZipStreamError) -> u8 {
 mod tests {
     use super::*;
     use rakuten_drive::api::TransferMeta;
-    use wiremock::matchers::{method, path, query_param};
+    use wiremock::matchers::{body_partial_json, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     const CODE: &str = "TESTCODE123";
@@ -495,6 +515,78 @@ mod tests {
         let (code, detail) = process_link(&api, &fetcher, CODE, &cli, &out_dir).await;
         assert_eq!(code, exit::INVALID);
         assert!(detail["error"].as_str().unwrap().contains("invalid"));
+    }
+
+    #[test]
+    fn download_tuning_flags() {
+        let plain = Cli::parse_from(["rakuten-rs", "CODE"]);
+        assert_eq!(plain.retries, 3);
+        assert!(!plain.skip_existing);
+        let tuned = Cli::parse_from(["rakuten-rs", "CODE", "--retries", "6", "--skip-existing"]);
+        assert_eq!(tuned.retries, 6);
+        assert!(tuned.skip_existing);
+    }
+
+    #[tokio::test]
+    async fn per_file_run_resumes_with_skip_existing() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(format!("/transfer/v1/key/relay/query/{CODE}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "key": CODE, "transfer_id": "tid", "server": server.uri(),
+                "file_count": 2, "file_size": 2, "expires_at": 4_102_444_800u64
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v1/link/{CODE}/list")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "files": [file("a.jpg"), file("b.jpg")]
+            })))
+            .mount(&server)
+            .await;
+        // a.jpg is already complete; only b.jpg must be minted and downloaded.
+        Mock::given(method("POST"))
+            .and(path(format!("/v1/link/{CODE}/view")))
+            .and(body_partial_json(serde_json::json!({ "path": "b.jpg" })))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({ "url": format!("{}/dl/b.jpg", server.uri()) }),
+                ),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/dl/b.jpg"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"x".to_vec()))
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(CODE)).unwrap();
+        std::fs::write(dir.path().join(CODE).join("a.jpg"), b"x").unwrap();
+        let cli = Cli::parse_from([
+            "rakuten-rs",
+            CODE,
+            "--skip-existing",
+            "--out",
+            dir.path().to_str().unwrap(),
+        ]);
+        let api = ApiClient::with_api_base(server.uri());
+        let fetcher = Fetcher::new(
+            api.clone(),
+            FetchOptions {
+                retries: cli.retries,
+                concurrency: cli.concurrency,
+                skip_existing: cli.skip_existing,
+            },
+        );
+        let out_dir = cli.resolve_out(&Config::default());
+        let (code, detail) = process_link(&api, &fetcher, CODE, &cli, &out_dir).await;
+        assert_eq!(code, exit::OK);
+        assert_eq!(detail["succeeded"], 1);
+        assert_eq!(detail["skipped"], 1);
+        assert_eq!(detail["failed"], 0);
     }
 
     #[tokio::test]

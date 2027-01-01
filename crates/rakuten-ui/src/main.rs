@@ -77,6 +77,10 @@ pub(crate) struct StartupArgs {
     /// Silence per-file activity lines by default.
     #[arg(long)]
     pub quiet: bool,
+
+    /// Resume: leave files already on disk at the expected size untouched.
+    #[arg(long)]
+    pub skip_existing: bool,
 }
 
 #[derive(Clone)]
@@ -278,6 +282,11 @@ pub(crate) fn use_app_state(boot: BootConfig) -> App {
         .clamp(1, 64);
     let init_max_transfers = saved.max_concurrent_transfers.clamp(1, 8);
     let init_quiet = if boot.args.quiet { true } else { saved.quiet };
+    let init_skip_existing = if boot.args.skip_existing {
+        true
+    } else {
+        saved.skip_existing
+    };
     let init_notify = saved.notify;
     let init_scale = saved.scale.unwrap_or_else(|| prefs::default_scale(hidpi));
     let init_history = history::load();
@@ -290,6 +299,7 @@ pub(crate) fn use_app_state(boot: BootConfig) -> App {
     let concurrency = use_signal(move || init_conc);
     let max_concurrent_transfers = use_signal(move || init_max_transfers);
     let quiet = use_signal(move || init_quiet);
+    let skip_existing = use_signal(move || init_skip_existing);
     let notify = use_signal(move || init_notify);
     let window_focused = use_signal(|| true);
     let scale = use_signal(move || init_scale);
@@ -314,6 +324,7 @@ pub(crate) fn use_app_state(boot: BootConfig) -> App {
             concurrency,
             max_concurrent_transfers,
             quiet,
+            skip_existing,
             notify,
             window_focused,
             scale,
@@ -386,6 +397,7 @@ pub(crate) fn AppShell(include_fonts: bool) -> Element {
     let max_transfers_val = *app.max_concurrent_transfers.read();
     let notify_val = *app.notify.read();
     let quiet_val = *app.quiet.read();
+    let skip_existing_val = *app.skip_existing.read();
     let is_settings_open = *app.settings_open.read();
 
     let summary_text = {
@@ -402,6 +414,9 @@ pub(crate) fn AppShell(include_fonts: bool) -> Element {
             parts.push("Quiet".to_string());
         } else if !notify_val {
             parts.push("No notify".to_string());
+        }
+        if skip_existing_val {
+            parts.push("Resume".to_string());
         }
         parts.join(" · ")
     };
@@ -465,6 +480,7 @@ fn SettingsDrawer() -> Element {
     let conc_val = *app.concurrency.read();
     let max_transfers_val = *app.max_concurrent_transfers.read();
     let quiet_val = *app.quiet.read();
+    let skip_existing_val = *app.skip_existing.read();
     let notify_val = *app.notify.read();
     let scale_pct = ((app.scale)() * 100.0).round() as i32;
 
@@ -475,6 +491,7 @@ fn SettingsDrawer() -> Element {
     let mut app_mt_dec = app.clone();
     let mut app_mt_inc = app.clone();
     let mut app_quiet = app.clone();
+    let mut app_skip = app.clone();
     let mut app_notify = app.clone();
     let mut app_dec = app.clone();
     let mut app_inc = app.clone();
@@ -613,6 +630,33 @@ fn SettingsDrawer() -> Element {
                                 span { "Quiet summary only" }
                             }
                             div { class: "field-hint", "Collapse per-file progress unless a file fails" }
+                        }
+
+                        div { class: "flag-col",
+                            div { class: "field-head",
+                                span { class: "field-label", "Resume" }
+                                span { class: "flag-pill", "--skip-existing" }
+                            }
+                            div {
+                                id: "skip-existing-toggle",
+                                class: "check-row",
+                                onclick: move |_| app_skip.set_skip_existing(!skip_existing_val),
+                                CheckBox {
+                                    checked: skip_existing_val,
+                                    ontoggle: Callback::new({
+                                        let mut app_s = app.clone();
+                                        move |v| app_s.set_skip_existing(v)
+                                    }),
+                                }
+                                span { "Keep files already on disk at their full size" }
+                            }
+                            div { class: "field-hint",
+                                if mode_val == DownloadMode::Direct {
+                                    "Re-run a partly downloaded transfer without refetching finished files"
+                                } else {
+                                    "Only applies to Files (Fast) mode"
+                                }
+                            }
                         }
 
                         div { class: "flag-col",
@@ -830,10 +874,18 @@ fn ControlsPanel() -> Element {
     let mode_val = *app.mode.read();
     let conc_val = *app.concurrency.read();
     let quiet_val = *app.quiet.read();
+    let skip_existing_val = *app.skip_existing.read();
     let busy_mode = *app.busy.read();
     let is_busy = busy_mode.is_some();
 
-    let cli_cmd = fmt::format_cli_command(&out_val, mode_val, conc_val, quiet_val, &parsed_links);
+    let cli_cmd = fmt::format_cli_command(
+        &out_val,
+        mode_val,
+        conc_val,
+        quiet_val,
+        skip_existing_val,
+        &parsed_links,
+    );
     let cli_display = fmt::middle(&cli_cmd, 82);
 
     let layout_hint = match mode_val {
@@ -1524,6 +1576,11 @@ fn JobCard(job: TransferJob) -> Element {
                                         "file-status-ok",
                                         "OK",
                                         fmt::bytes(*bytes),
+                                    ),
+                                    Outcome::Skipped { .. } => (
+                                        "file-status-ok",
+                                        "SKIP",
+                                        "already on disk".to_string(),
                                     ),
                                     Outcome::Failed { error } => (
                                         "file-status-fail",

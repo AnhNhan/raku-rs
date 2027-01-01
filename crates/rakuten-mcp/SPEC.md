@@ -16,8 +16,9 @@ tool hosts. No download logic of its own; the protocol layer is thin wrapping.
 - `resolve_link(link)` → transfer metadata JSON (`file_count`, `file_size`,
   `expires_at`, `summary`, …).
 - `list_files(link)` → metadata + full file list JSON.
-- `download(link, out_dir?, mode?, concurrency?)` → `{ job_id, status }`
-  immediately; `mode` = `per-file` (default) | `zip` | `zip-extract`.
+- `download(link, out_dir?, mode?, concurrency?, skip_existing?)` → `{ job_id, status }`
+  immediately; `mode` = `per-file` (default) | `zip` | `zip-extract`; `skip_existing`
+  resumes a partly downloaded transfer (per-file mode).
 - `job_status(job_id)` → `{ status: running|completed|failed, total, done,
   failed, bytes_done, result?, error? }`. For `zip-extract`, `result` also carries
   `count_check` (expected/actual files + bytes) and a `warning` when the tree is

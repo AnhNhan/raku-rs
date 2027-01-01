@@ -46,6 +46,16 @@ The reCAPTCHA-Enterprise / Firebase-App-Check / Cognito traffic the SPA also emi
 belongs to other features (upload, S3-direct) — **not** required for this download
 path. That resolves the earlier "no browser" feasibility risk.
 
+**Minting is flaky (confirmed live).** The two URL-mint calls — `view` and
+`download/web` (and the `key/search` that gates the latter) — intermittently
+answer `400 {"error":"403 Forbidden"}`: the same request succeeds seconds later,
+no file is deterministically broken, whole minutes swing between ~0% and ~70%
+failure, and `list` / `relay/query` stay clean. It is a server-side hiccup (the
+web SPA hits it too — its own S3 client uses `maxTries: 4`). The core mints
+through a bounded, jittered **mint retry budget** (`api::MintPolicy`, default 8
+attempts, 200 ms → 4 s) and keeps the server's body in the error text; a
+remaining failure is a per-file failure, recoverable with `--skip-existing`.
+
 ## System shape
 
 A Cargo workspace with four crates:
@@ -56,11 +66,13 @@ A Cargo workspace with four crates:
   front-end-agnostic, returning plain serializable results and typed errors; no
   CLI / terminal / UI dependencies. Internally:
   - **api** — the private-API client: resolution (relay/query + list) and URL
-    minting (view / download/web, the latter needing key/search first); owns the
+    minting (view / download/web, the latter needing key/search first) through a
+    jittered retry budget for the server's intermittent mint failures; owns the
     anonymous handshake and presigned-URL expiry.
   - **fetch** — download to disk: per-file parallel (size-verified, retried,
-    per-file isolated, streaming byte progress), zip save as a single `.zip`, or
-    the zip's bytes streamed to a consumer (fail-fast, no file).
+    per-file isolated, streaming byte progress, optional `skip_existing` resume),
+    zip save as a single `.zip`, or the zip's bytes streamed to a consumer
+    (fail-fast, no file).
   - **extract** — unzip a finished archive (ZipArchive), CRC-32 verify, dedupe
     byte-identical entries, keep+report collisions; owns the shared dedupe rules
     and report type.
@@ -70,14 +82,14 @@ A Cargo workspace with four crates:
     live download with no temp archive.
 - **`rakuten-rs` — the CLI binary crate.** A thin front-end over the core: link
   intake (args / file / stdin), `--out`, `--zip[=raw|extract]`, `--concurrency`,
-  `--quiet`, per-transfer subfolders, progress to stderr, distinct exit codes.
-  See `rakuten-rs-cli`.
+  `--retries`, `--skip-existing`, `--quiet`, per-transfer subfolders, progress to
+  stderr, distinct exit codes. See `rakuten-rs-cli`.
 - **`rakuten-ui` — the minimal desktop UI crate.** A cross-platform Dioxus Native
   (Blitz / Vello) window for Linux, Windows, and macOS universal (`lipo`). Exposes
   every CLI flag intuitively (`LINKS`, `--links-file`, `--out`,
-  `--zip[=raw|extract]`, `--concurrency`, `--quiet`), accepts the same CLI flags
-  on launch, and renders a live equivalent `rakuten-rs` command preview. See
-  `rakuten-ui-desktop`.
+  `--zip[=raw|extract]`, `--concurrency`, `--quiet`, `--skip-existing`), accepts
+  the same CLI flags on launch, and renders a live equivalent `rakuten-rs` command
+  preview. See `rakuten-ui-desktop`.
 - **`rakuten-mcp` — the MCP server binary crate.** A stdio MCP server (official
   `rmcp` SDK) exposing `resolve_link`, `list_files`, `download`, `job_status`.
   Downloads are background jobs (start + poll) so long transfers don't block a
@@ -108,6 +120,11 @@ reaching into internals, and dependencies run one way (CLI / UI / MCP → core).
 - **Integrity per mode.** Per-file: verify size against the list (+ TLS); no
   server content-hash exists (ETag is multipart, key ≠ content hash). Zip mode:
   verify each entry's CRC-32.
+- **Retry minting, not the bytes.** The intermittent mint failure lives on the
+  tiny JSON call, so it gets its own budget there (`api::MintPolicy`) instead of
+  burning a whole download attempt (re-mint + re-transfer + re-verify) per
+  hiccup. Retrying the *stream* stays cheap (`fetch.retries`, default 3) and the
+  streaming zip path stays fail-fast.
 - **Completeness check warns, not fails.** Verified mode compares the extracted
   tree against the transfer totals (`ExtractReport::check_against`): unique files
   vs `file_count`, kept bytes vs `file_size`. Confirmed live that both count

@@ -4,13 +4,22 @@
 //! `list` (paginated file list), and minting the per-file / zip download URLs
 //! (`view` / `download/web`). No authentication is required on this path.
 //!
+//! Minting is the flaky part of the API, so it runs through a bounded, jittered
+//! retry budget ([`MintPolicy`]) and every error carries the server's own body
+//! instead of a bare status code.
+//!
 //! See `architecture.md` (spec `rakuten-rs-architecture`) for the confirmed
 //! contract.
+
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 /// Default public API host for the transfer service.
 const DEFAULT_API_BASE: &str = "https://api.rakuten-drive.com";
+
+/// Max characters of an error body kept in [`ApiError::Unexpected`].
+const BODY_SNIPPET: usize = 160;
 
 /// Client identifiers the transfer API requires on URL-mint requests.
 const APP_VERSION: &str = "v21.11.10";
@@ -102,11 +111,90 @@ struct UrlResponse {
     url: String,
 }
 
+/// How hard to retry the URL-mint calls (`view` / `download/web`) and the
+/// `key/search` registration that precedes them.
+///
+/// These fail *intermittently*: live, the same `view` request returns `200` one
+/// moment and `400 {"error":"403 Forbidden"}` the next, with the failure rate
+/// swinging between 0% and ~70% over minutes and showing no per-file pattern —
+/// a server-side hiccup, not a malformed request. The web SPA hits the same
+/// wall (its own AWS-SDK client uses `maxTries: 4`). Minting is cheap, tiny and
+/// idempotent, so it gets a larger, jittered budget than a byte download.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MintPolicy {
+    /// Total attempts per call (`1` disables retrying).
+    pub attempts: u32,
+    /// Backoff before the 2nd attempt; doubles each attempt to `max_backoff`.
+    pub base_backoff: Duration,
+    /// Cap on a single backoff sleep.
+    pub max_backoff: Duration,
+}
+
+impl Default for MintPolicy {
+    fn default() -> Self {
+        Self {
+            attempts: 8,
+            base_backoff: Duration::from_millis(200),
+            max_backoff: Duration::from_millis(4000),
+        }
+    }
+}
+
+impl MintPolicy {
+    /// A policy that never retries (used by tests that count requests).
+    pub fn once() -> Self {
+        Self {
+            attempts: 1,
+            ..Default::default()
+        }
+    }
+
+    /// Backoff before attempt `attempt` (2-based), doubled and capped.
+    fn backoff(&self, attempt: u32) -> Duration {
+        let steps = attempt.saturating_sub(2).min(6);
+        (self.base_backoff.saturating_mul(1 << steps)).min(self.max_backoff)
+    }
+}
+
+/// Spread concurrent retries so 8 workers don't stampede in lockstep: a value
+/// in `[backoff / 2, backoff]`, varied by wall-clock nanos and a per-call salt.
+fn jitter(backoff: Duration, salt: u64) -> Duration {
+    let floor = backoff / 2;
+    let span = backoff.saturating_sub(floor).max(Duration::from_millis(1));
+    let tick = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    floor + Duration::from_nanos((salt ^ tick.rotate_left(17)) % span.as_nanos() as u64)
+}
+
+/// FNV-1a over the request body: same policy, different files, different phases.
+fn salt_of(body: &serde_json::Value) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in body.to_string().bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Whether a mint response is worth another attempt. `400` is on the list
+/// because the transfer service reports its upstream failures that way (see
+/// [`MintPolicy`]); permanent answers (`401`/`403`/`404`: bad link, password,
+/// revoked) are not.
+fn retryable_status(status: reqwest::StatusCode) -> bool {
+    status == reqwest::StatusCode::BAD_REQUEST
+        || status == reqwest::StatusCode::REQUEST_TIMEOUT
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || status.is_server_error()
+}
+
 /// Anonymous client for the Rakuten Drive transfer API.
 #[derive(Debug, Clone)]
 pub struct ApiClient {
     http: reqwest::Client,
     api_base: String,
+    mint: MintPolicy,
 }
 
 impl Default for ApiClient {
@@ -126,7 +214,19 @@ impl ApiClient {
         Self {
             http: reqwest::Client::new(),
             api_base: api_base.into(),
+            mint: MintPolicy::default(),
         }
+    }
+
+    /// Override the URL-mint retry budget.
+    pub fn with_mint_policy(mut self, mint: MintPolicy) -> Self {
+        self.mint = mint;
+        self
+    }
+
+    /// The active URL-mint retry budget.
+    pub fn mint_policy(&self) -> MintPolicy {
+        self.mint
     }
 
     /// Resolve a share link (full `…/dl/{code}` URL or bare code) to metadata.
@@ -153,7 +253,11 @@ impl ApiClient {
             return Err(ApiError::InvalidKey);
         }
         if !status.is_success() {
-            return Err(ApiError::Unexpected(format!("relay/query status {status}")));
+            return Err(ApiError::Unexpected(describe(
+                "relay/query",
+                status,
+                &resp.text().await.unwrap_or_default(),
+            )));
         }
 
         let relay: RelayResponse = resp
@@ -209,7 +313,11 @@ impl ApiClient {
 
         let status = resp.status();
         if !status.is_success() {
-            return Err(ApiError::Unexpected(format!("list status {status}")));
+            return Err(ApiError::Unexpected(describe(
+                "list",
+                status,
+                &resp.text().await.unwrap_or_default(),
+            )));
         }
         let list: ListResponse = resp
             .json()
@@ -249,19 +357,14 @@ impl ApiClient {
             meta.server.trim_end_matches('/'),
             meta.code
         );
-        let resp = self
-            .http
-            .post(&url)
-            .json(&serde_json::json!({
-                "path": file.path,
-                "size": file.size,
-                "user_id": serde_json::Value::Null,
-                "app_version": APP_VERSION,
-                "os_type": OS_TYPE,
-            }))
-            .send()
-            .await?;
-        parse_url(resp, "view").await
+        let body = serde_json::json!({
+            "path": file.path,
+            "size": file.size,
+            "user_id": serde_json::Value::Null,
+            "app_version": APP_VERSION,
+            "os_type": OS_TYPE,
+        });
+        self.mint_url(&url, &body, "view").await
     }
 
     /// Mint the server-generated zip-all download URL (`download/web`).
@@ -275,18 +378,13 @@ impl ApiClient {
             meta.server.trim_end_matches('/'),
             meta.code
         );
-        let resp = self
-            .http
-            .post(&url)
-            .json(&serde_json::json!({
-                "transfer_id": meta.transfer_id,
-                "user_id": serde_json::Value::Null,
-                "app_version": APP_VERSION,
-                "os_type": OS_TYPE,
-            }))
-            .send()
-            .await?;
-        parse_url(resp, "download/web").await
+        let body = serde_json::json!({
+            "transfer_id": meta.transfer_id,
+            "user_id": serde_json::Value::Null,
+            "app_version": APP_VERSION,
+            "os_type": OS_TYPE,
+        });
+        self.mint_url(&url, &body, "download/web").await
     }
 
     /// Register the link key (`key/search`) so the zip endpoint will accept it.
@@ -296,33 +394,93 @@ impl ApiClient {
             self.api_base.trim_end_matches('/'),
             meta.code
         );
-        let resp = self
-            .http
-            .post(&url)
-            .json(&serde_json::json!({}))
-            .send()
+        self.post_ok(&url, &serde_json::json!({}), "key/search")
             .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(ApiError::Unexpected(format!("key/search status {status}")));
-        }
         Ok(())
+    }
+
+    /// POST a URL-mint body through the [`MintPolicy`] budget and read `{url}`.
+    async fn mint_url(
+        &self,
+        url: &str,
+        body: &serde_json::Value,
+        what: &str,
+    ) -> Result<String, ApiError> {
+        let resp = self.post_ok(url, body, what).await?;
+        let parsed: UrlResponse = resp
+            .json()
+            .await
+            .map_err(|e| ApiError::Unexpected(format!("decode {what}: {e}")))?;
+        Ok(parsed.url)
+    }
+
+    /// POST with the mint retry budget, returning the response only once the
+    /// status is success. Transient statuses (and transport errors) are retried
+    /// with jittered backoff; permanent ones fail immediately with the server's
+    /// own body attached.
+    async fn post_ok(
+        &self,
+        url: &str,
+        body: &serde_json::Value,
+        what: &str,
+    ) -> Result<reqwest::Response, ApiError> {
+        let salt = salt_of(body);
+        let attempts = self.mint.attempts.max(1);
+        let mut last = ApiError::Unexpected(format!("{what}: no attempt made"));
+        for attempt in 1..=attempts {
+            if attempt > 1 {
+                tokio::time::sleep(jitter(self.mint.backoff(attempt), salt)).await;
+            }
+            match self.http.post(url).json(body).send().await {
+                Err(e) => last = ApiError::from(e),
+                Ok(resp) => {
+                    let status = resp.status();
+                    if status.is_success() {
+                        return Ok(resp);
+                    }
+                    let text = resp.text().await.unwrap_or_default();
+                    last = ApiError::Unexpected(describe(what, status, &text));
+                    if !retryable_status(status) {
+                        return Err(last);
+                    }
+                }
+            }
+        }
+        Err(last)
+    }
+}
+
+/// `"view status 400 Bad Request: {\"error\":\"403 Forbidden\"}"` — the bare
+/// status alone is unhelpful when the server's own reason is in the body.
+fn describe(what: &str, status: reqwest::StatusCode, body: &str) -> String {
+    let detail = snippet(body);
+    if detail.is_empty() {
+        format!("{what} status {status}")
+    } else {
+        format!("{what} status {status}: {detail}")
+    }
+}
+
+/// One-line, length-capped preview of an error body.
+fn snippet(body: &str) -> String {
+    let flat: String = body
+        .chars()
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .collect();
+    let flat = flat.trim();
+    if flat.len() <= BODY_SNIPPET {
+        flat.to_string()
+    } else {
+        let cut = flat
+            .char_indices()
+            .nth(BODY_SNIPPET)
+            .map(|(i, _)| i)
+            .unwrap_or(flat.len());
+        format!("{}…", &flat[..cut])
     }
 }
 
 /// Decode a `{url}` mint response, mapping non-success to [`ApiError::Unexpected`].
-async fn parse_url(resp: reqwest::Response, what: &str) -> Result<String, ApiError> {
-    let status = resp.status();
-    if !status.is_success() {
-        return Err(ApiError::Unexpected(format!("{what} status {status}")));
-    }
-    let body: UrlResponse = resp
-        .json()
-        .await
-        .map_err(|e| ApiError::Unexpected(format!("decode {what}: {e}")))?;
-    Ok(body.url)
-}
-
 /// Extract the share-link code from a full URL or a bare code.
 fn parse_code(input: &str) -> Result<String, ApiError> {
     let input = input.trim();
@@ -484,6 +642,181 @@ mod tests {
         assert_eq!(files[0].key, "k1");
     }
 
+    // ---- URL minting: transient failures, retry budget, error detail ----
+
+    /// Mint policy that keeps the retry tests in the millisecond range.
+    fn fast_policy(attempts: u32) -> MintPolicy {
+        MintPolicy {
+            attempts,
+            base_backoff: Duration::from_millis(1),
+            max_backoff: Duration::from_millis(2),
+        }
+    }
+
+    fn entry(path: &str, size: u64) -> FileEntry {
+        FileEntry {
+            path: path.into(),
+            name: String::new(),
+            size,
+            prefix: String::new(),
+            key: "k".into(),
+            downloadable: true,
+            group: CODE.into(),
+        }
+    }
+
+    fn meta_for(server_uri: &str) -> TransferMeta {
+        TransferMeta {
+            code: CODE.into(),
+            transfer_id: "tid".into(),
+            server: server_uri.into(),
+            file_count: 1,
+            file_size: 10,
+            expires_at: FUTURE,
+            has_password: false,
+            summary: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn mint_retries_transient_400_and_succeeds() {
+        let server = MockServer::start().await;
+        // The live symptom: 400 {"error":"403 Forbidden"} that clears on retry.
+        Mock::given(method("POST"))
+            .and(path(format!("/v1/link/{CODE}/view")))
+            .respond_with(
+                ResponseTemplate::new(400).set_body_bytes(br#"{"error":"403 Forbidden"}"#),
+            )
+            .up_to_n_times(3)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(format!("/v1/link/{CODE}/view")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "url": "https://cdn/u" })),
+            )
+            .mount(&server)
+            .await;
+        let client = ApiClient::with_api_base(server.uri()).with_mint_policy(fast_policy(8));
+        let url = client
+            .view_url(&meta_for(&server.uri()), &entry("a.jpg", 5))
+            .await
+            .unwrap();
+        assert_eq!(url, "https://cdn/u");
+    }
+
+    #[tokio::test]
+    async fn mint_gives_up_with_the_server_body_in_the_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(format!("/v1/link/{CODE}/view")))
+            .respond_with(
+                ResponseTemplate::new(400).set_body_bytes(br#"{"error":"403 Forbidden"}"#),
+            )
+            .expect(2) // attempts budget honoured, no infinite loop
+            .mount(&server)
+            .await;
+        let client = ApiClient::with_api_base(server.uri()).with_mint_policy(fast_policy(2));
+        let err = client
+            .view_url(&meta_for(&server.uri()), &entry("a.jpg", 5))
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("view status 400"), "{msg}");
+        assert!(msg.contains("403 Forbidden"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn mint_does_not_retry_permanent_status() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(format!("/v1/link/{CODE}/view")))
+            .respond_with(ResponseTemplate::new(404).set_body_bytes(b"no such link"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = ApiClient::with_api_base(server.uri()).with_mint_policy(fast_policy(8));
+        let err = client
+            .view_url(&meta_for(&server.uri()), &entry("a.jpg", 5))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("no such link"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn mint_policy_once_rejects_first_failure() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(format!("/v1/link/{CODE}/view")))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = ApiClient::with_api_base(server.uri()).with_mint_policy(MintPolicy::once());
+        assert!(client
+            .view_url(&meta_for(&server.uri()), &entry("a.jpg", 5))
+            .await
+            .is_err());
+    }
+
+    #[test]
+    fn retryable_status_covers_the_transient_set() {
+        for s in [400u16, 408, 429, 500, 502, 503] {
+            assert!(
+                retryable_status(reqwest::StatusCode::from_u16(s).unwrap()),
+                "{s}"
+            );
+        }
+        for s in [401u16, 403, 404, 410, 200] {
+            assert!(
+                !retryable_status(reqwest::StatusCode::from_u16(s).unwrap()),
+                "{s}"
+            );
+        }
+    }
+
+    #[test]
+    fn describe_attaches_a_bounded_body() {
+        let status = reqwest::StatusCode::BAD_REQUEST;
+        assert_eq!(
+            describe("view", status, "{\"error\":\"403 Forbidden\"}\n"),
+            format!("view status {status}: {{\"error\":\"403 Forbidden\"}}")
+        );
+        assert_eq!(
+            describe("view", status, "   \n "),
+            format!("view status {status}")
+        );
+        let long = "x".repeat(500);
+        let out = describe("view", status, &long);
+        assert!(out.chars().count() < BODY_SNIPPET + 40, "{}", out.len());
+        assert!(out.ends_with('…'));
+    }
+
+    #[test]
+    fn backoff_doubles_and_caps() {
+        let p = MintPolicy::default();
+        assert!(p.backoff(2) < p.backoff(4));
+        assert_eq!(p.backoff(9), p.max_backoff);
+    }
+
+    #[test]
+    fn jitter_stays_in_the_backoff_window() {
+        let base = Duration::from_millis(400);
+        for salt in 0..50u64 {
+            let j = jitter(base, salt);
+            assert!(j >= base / 2 && j <= base, "{j:?}");
+        }
+        // Different salts spread the wakeups instead of stampeding together.
+        let spread: u64 = (0..20)
+            .map(|s| jitter(base, s).as_millis() as u64)
+            .collect::<Vec<_>>()
+            .iter()
+            .sum::<u64>()
+            / 20;
+        assert!(spread > base.as_millis() as u64 / 3, "{spread}");
+    }
+
     #[tokio::test]
     #[ignore = "hits the live Rakuten Drive API; run with `cargo test -- --ignored`"]
     async fn live_resolve_and_list() {
@@ -495,5 +828,30 @@ mod tests {
         assert!(meta.file_count > 0);
         let files = client.list_files(&meta, 0, 4).await.unwrap();
         assert!(!files.is_empty());
+    }
+
+    /// The live `view` endpoint fails a noticeable fraction of mints with
+    /// `400 {"error":"403 Forbidden"}`; the default [`MintPolicy`] must turn
+    /// that into zero failures without downloading anything.
+    #[tokio::test]
+    #[ignore = "hits the live Rakuten Drive API; run with `cargo test -- --ignored`"]
+    async fn live_mint_survives_server_flakiness() {
+        let client = ApiClient::new();
+        let meta = client
+            .resolve_meta("https://www.rakuten-drive.com/dl/8BWAL1V1HPBJ")
+            .await
+            .unwrap();
+        let files = client.list_files(&meta, 0, 39).await.unwrap();
+        assert!(files.len() >= 20, "only {} files listed", files.len());
+        let urls = futures::future::try_join_all(
+            files
+                .iter()
+                .map(|f| client.view_url(&meta, f))
+                .collect::<Vec<_>>(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(urls.len(), files.len());
+        assert!(urls.iter().all(|u| u.starts_with("https://")));
     }
 }

@@ -38,6 +38,10 @@ pub struct DownloadArgs {
     /// Concurrent files in per-file mode (default 8).
     #[serde(default)]
     pub concurrency: Option<usize>,
+    /// Resume: leave files already on disk at the expected size untouched
+    /// (per-file mode, default false).
+    #[serde(default)]
+    pub skip_existing: Option<bool>,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -113,13 +117,20 @@ impl RakutenMcp {
             .or_else(|| self.default_out_dir.clone())
             .unwrap_or_else(|| PathBuf::from("."));
         let concurrency = args.concurrency.unwrap_or(8);
+        let skip_existing = args.skip_existing.unwrap_or(false);
 
         let id = self.jobs.create(&args.link, mode);
         let jobs = self.jobs.clone();
         let api = self.api.clone();
         let jid = id.clone();
+        let spec = JobSpec {
+            mode,
+            out_dir,
+            concurrency,
+            skip_existing,
+        };
         tokio::spawn(async move {
-            let result = run_job(&jobs, &jid, &api, meta, mode, out_dir, concurrency).await;
+            let result = run_job(&jobs, &jid, &api, meta, spec).await;
             match result {
                 Ok(value) => jobs.complete(&jid, value),
                 Err(error) => jobs.fail(&jid, error),
@@ -193,20 +204,34 @@ fn json_result(r: Result<serde_json::Value, String>) -> CallToolResult {
     }
 }
 
+/// How a job should run, decided at `download` time and carried to the worker.
+#[derive(Debug, Clone)]
+struct JobSpec {
+    mode: Mode,
+    out_dir: PathBuf,
+    concurrency: usize,
+    skip_existing: bool,
+}
+
 /// Drive one download job to completion, keeping the shared registry updated.
 async fn run_job(
     jobs: &Arc<JobManager>,
     id: &str,
     api: &ApiClient,
     meta: TransferMeta,
-    mode: Mode,
-    out_dir: PathBuf,
-    concurrency: usize,
+    spec: JobSpec,
 ) -> Result<serde_json::Value, String> {
+    let JobSpec {
+        mode,
+        out_dir,
+        concurrency,
+        skip_existing,
+    } = spec;
     let fetcher = Fetcher::new(
         api.clone(),
         FetchOptions {
             concurrency,
+            skip_existing,
             ..Default::default()
         },
     );
@@ -221,7 +246,7 @@ async fn run_job(
                 .fetch_transfer_with_progress(&meta, &files, &dest, move |r| {
                     let js = &js;
                     js.update(&jid, |j| match r.outcome {
-                        Outcome::Ok { .. } => j.done += 1,
+                        Outcome::Ok { .. } | Outcome::Skipped { .. } => j.done += 1,
                         Outcome::Failed { .. } => j.failed += 1,
                     });
                 })
@@ -236,6 +261,7 @@ async fn run_job(
                 .collect();
             Ok(json!({
                 "succeeded": report.succeeded(),
+                "skipped": report.skipped(),
                 "failed": report.failed(),
                 "out_dir": dest.display().to_string(),
                 "failures": failures,
@@ -414,6 +440,7 @@ mod tests {
                 out_dir: Some(dir.path().display().to_string()),
                 mode: Some("per-file".into()),
                 concurrency: Some(2),
+                skip_existing: None,
             })
             .await
             .unwrap();
@@ -443,6 +470,7 @@ mod tests {
             out_dir: None,
             mode: Some("tar".into()),
             concurrency: None,
+            skip_existing: None,
         };
         assert!(mcp
             .start_download(&bad_mode)
@@ -454,6 +482,7 @@ mod tests {
             out_dir: None,
             mode: None,
             concurrency: None,
+            skip_existing: None,
         };
         assert!(mcp.start_download(&bad_link).await.is_err());
         assert!(mcp.job_json("job-404").is_err());
@@ -548,6 +577,7 @@ mod tests {
                 out_dir: Some(dir.path().display().to_string()),
                 mode: Some("zip-extract".into()),
                 concurrency: None,
+                skip_existing: None,
             })
             .await
             .unwrap();

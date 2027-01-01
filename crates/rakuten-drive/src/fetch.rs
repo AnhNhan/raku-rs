@@ -2,9 +2,11 @@
 //!
 //! Per-file (default): mint a presigned URL per file and download concurrently,
 //! writing each file as it completes, verifying size, isolating per-file
-//! failures. Zip: save the server-generated archive as a single `.zip`
-//! (`fetch_zip`), or stream its bytes to a consumer (`fetch_zip_chunks`) —
-//! the transport for [`crate::stream`]'s unzip-as-we-go.
+//! failures. Minting is retried harder than the bytes (see [`crate::api::MintPolicy`]),
+//! because the transfer service fails it intermittently. [`FetchOptions::skip_existing`]
+//! turns a re-run into a resume. Zip: save the server-generated archive as a
+//! single `.zip` (`fetch_zip`), or stream its bytes to a consumer
+//! (`fetch_zip_chunks`) — the transport for [`crate::stream`]'s unzip-as-we-go.
 //!
 //! Unzip / dedupe / CRC-32 integrity live in `extract` (finished archives)
 //! and `stream` (as bytes arrive).
@@ -43,6 +45,11 @@ pub struct FetchOptions {
     pub concurrency: usize,
     /// Retry attempts per file after the first try.
     pub retries: u32,
+    /// Skip a file already on disk at the exact expected size (resume a run).
+    ///
+    /// A file only survives here if a previous attempt verified its size —
+    /// partial writes are removed on failure — so a match means "already done".
+    pub skip_existing: bool,
 }
 
 impl Default for FetchOptions {
@@ -50,6 +57,7 @@ impl Default for FetchOptions {
         Self {
             concurrency: 8,
             retries: 3,
+            skip_existing: false,
         }
     }
 }
@@ -58,8 +66,17 @@ impl Default for FetchOptions {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "lowercase")]
 pub enum Outcome {
-    Ok { dest: String, bytes: u64 },
-    Failed { error: String },
+    Ok {
+        dest: String,
+        bytes: u64,
+    },
+    /// Not fetched: `dest` already held the expected number of bytes.
+    Skipped {
+        dest: String,
+    },
+    Failed {
+        error: String,
+    },
 }
 
 /// One file's result in a [`DownloadReport`].
@@ -88,6 +105,22 @@ impl DownloadReport {
         self.results
             .iter()
             .filter(|r| matches!(r.outcome, Outcome::Failed { .. }))
+            .count()
+    }
+
+    /// Files left untouched because they were already complete.
+    pub fn skipped(&self) -> usize {
+        self.results
+            .iter()
+            .filter(|r| matches!(r.outcome, Outcome::Skipped { .. }))
+            .count()
+    }
+
+    /// Files now present on disk (freshly downloaded + already complete).
+    pub fn placed(&self) -> usize {
+        self.results
+            .iter()
+            .filter(|r| matches!(r.outcome, Outcome::Ok { .. } | Outcome::Skipped { .. }))
             .count()
     }
 }
@@ -153,13 +186,17 @@ impl Fetcher {
                     .fetch_file_with_bytes(meta, &file, out_dir, on_bytes)
                     .await
                 {
-                    Ok(dest) => FileResult {
-                        path,
-                        outcome: Outcome::Ok {
-                            dest: dest.display().to_string(),
-                            bytes: size,
-                        },
-                    },
+                    Ok((dest, skipped)) => {
+                        let dest = dest.display().to_string();
+                        FileResult {
+                            path,
+                            outcome: if skipped {
+                                Outcome::Skipped { dest }
+                            } else {
+                                Outcome::Ok { dest, bytes: size }
+                            },
+                        }
+                    }
                     Err(e) => FileResult {
                         path,
                         outcome: Outcome::Failed {
@@ -183,18 +220,25 @@ impl Fetcher {
         file: &FileEntry,
         out_dir: &Path,
     ) -> Result<PathBuf, FetchError> {
-        self.fetch_file_with_bytes(meta, file, out_dir, &|_| {})
-            .await
+        let (dest, _) = self
+            .fetch_file_with_bytes(meta, file, out_dir, &|_| {})
+            .await?;
+        Ok(dest)
     }
 
+    /// Fetch one file; the boolean is `true` when the file was skipped because
+    /// it was already on disk complete ([`FetchOptions::skip_existing`]).
     async fn fetch_file_with_bytes(
         &self,
         meta: &TransferMeta,
         file: &FileEntry,
         out_dir: &Path,
         on_bytes: &(impl Fn(i64) + Send + Sync),
-    ) -> Result<PathBuf, FetchError> {
+    ) -> Result<(PathBuf, bool), FetchError> {
         let dest = safe_dest(out_dir, &file.path)?;
+        if self.opts.skip_existing && complete_on_disk(&dest, file.size).await {
+            return Ok((dest, true));
+        }
         let mut result = Err(FetchError::HttpStatus(0));
         for attempt in 0..=self.opts.retries {
             if attempt > 0 {
@@ -208,7 +252,7 @@ impl Fetcher {
                 })
                 .await
             {
-                Ok(bytes) if bytes == file.size => return Ok(dest),
+                Ok(bytes) if bytes == file.size => return Ok((dest, false)),
                 Ok(bytes) => Err(FetchError::SizeMismatch {
                     expected: file.size,
                     actual: bytes,
@@ -345,6 +389,14 @@ async fn download_to_file(
     }
     file.flush().await?;
     Ok((bytes, total))
+}
+
+/// Whether `dest` already holds exactly `size` bytes (skip-existing check).
+async fn complete_on_disk(dest: &Path, size: u64) -> bool {
+    tokio::fs::metadata(dest)
+        .await
+        .map(|m| m.is_file() && m.len() == size)
+        .unwrap_or(false)
 }
 
 /// Join a transfer-relative path under `out_dir`, rejecting traversal / absolute
@@ -567,6 +619,7 @@ mod tests {
             FetchOptions {
                 retries: 0,
                 concurrency: 2,
+                ..Default::default()
             },
         );
         let report = fetcher
@@ -695,6 +748,7 @@ mod tests {
             FetchOptions {
                 retries: 1,
                 concurrency: 1,
+                ..Default::default()
             },
         );
         let net_bytes = AtomicI64::new(0);
@@ -711,6 +765,100 @@ mod tests {
             .await;
         assert_eq!(report.succeeded(), 1);
         assert_eq!(net_bytes.load(Ordering::Relaxed), 5);
+    }
+
+    #[tokio::test]
+    async fn fetch_file_survives_a_transient_mint_failure() {
+        let server = MockServer::start().await;
+        let meta = meta_for(&server.uri());
+        // The live symptom: `view` intermittently answers 400 {"error":"403 Forbidden"}.
+        Mock::given(method("POST"))
+            .and(path(format!("/v1/link/{CODE}/view")))
+            .respond_with(
+                ResponseTemplate::new(400).set_body_bytes(br#"{"error":"403 Forbidden"}"#),
+            )
+            .up_to_n_times(2)
+            .mount(&server)
+            .await;
+        mount_view(&server, "a.jpg", "/dl/a.jpg").await;
+        Mock::given(method("GET"))
+            .and(path("/dl/a.jpg"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"hello".to_vec()))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let api = ApiClient::with_api_base(server.uri()).with_mint_policy(
+            // Retries, but in the millisecond range so the test stays fast.
+            crate::api::MintPolicy {
+                attempts: 6,
+                base_backoff: std::time::Duration::from_millis(1),
+                max_backoff: std::time::Duration::from_millis(2),
+            },
+        );
+        let fetcher = Fetcher::new(api, no_retry());
+        let dest = fetcher
+            .fetch_file(&meta, &file_entry("a.jpg", 5), dir.path())
+            .await
+            .unwrap();
+        assert_eq!(tokio::fs::read(&dest).await.unwrap(), b"hello");
+    }
+
+    #[tokio::test]
+    async fn skip_existing_leaves_complete_files_alone() {
+        let server = MockServer::start().await;
+        let meta = meta_for(&server.uri());
+        // No mint mock at all: expecting a request here would hang the test.
+        let dir = tempfile::tempdir().unwrap();
+        tokio::fs::write(&dir.path().join("a.jpg"), b"hello")
+            .await
+            .unwrap();
+        let fetcher = Fetcher::new(
+            ApiClient::with_api_base(server.uri()),
+            FetchOptions {
+                skip_existing: true,
+                ..Default::default()
+            },
+        );
+        let report = fetcher
+            .fetch_transfer(&meta, &[file_entry("a.jpg", 5)], dir.path())
+            .await;
+        assert_eq!(report.placed(), 1);
+        assert_eq!(report.succeeded(), 0);
+        assert_eq!(report.skipped(), 1);
+        assert_eq!(report.failed(), 0);
+        assert!(matches!(report.results[0].outcome, Outcome::Skipped { .. }));
+    }
+
+    #[tokio::test]
+    async fn skip_existing_redownloads_a_size_mismatch() {
+        let server = MockServer::start().await;
+        let meta = meta_for(&server.uri());
+        mount_view(&server, "a.jpg", "/dl/a.jpg").await;
+        Mock::given(method("GET"))
+            .and(path("/dl/a.jpg"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"hello".to_vec()))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        // Wrong size on disk (a stale partial from a mode that kept it).
+        tokio::fs::write(&dir.path().join("a.jpg"), b"he")
+            .await
+            .unwrap();
+        let fetcher = Fetcher::new(
+            ApiClient::with_api_base(server.uri()),
+            FetchOptions {
+                skip_existing: true,
+                ..Default::default()
+            },
+        );
+        let report = fetcher
+            .fetch_transfer(&meta, &[file_entry("a.jpg", 5)], dir.path())
+            .await;
+        assert_eq!((report.succeeded(), report.skipped()), (1, 0));
+        assert_eq!(
+            tokio::fs::read(dir.path().join("a.jpg")).await.unwrap(),
+            b"hello"
+        );
     }
 
     #[tokio::test]

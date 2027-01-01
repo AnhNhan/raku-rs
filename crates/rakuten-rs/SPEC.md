@@ -20,6 +20,13 @@ report results, return meaningful exit codes. No download logic of its own.
 - `--zip[=raw|extract]` — bare `--zip` saves the raw `.zip`; `--zip=extract`
   unzips as it downloads + CRC-32 verifies.
 - `--concurrency <N>` — concurrent files per transfer (default 8).
+- `--retries <N>` — retry attempts per file after the first try (default 3).
+  URL minting has its own bounded, jittered budget in the core
+  (`rakuten-drive-core` → api contract).
+- `--skip-existing` — resume: leave files already on disk at the expected size
+  untouched (per-file mode only). Per-file `--json` detail gains `skipped`, and
+  stderr prints a `skipped` line per file plus an `N ok, M skipped, K failed`
+  summary.
 - `--links-file <FILE>` — read links from a file (one per line).
 - `--quiet` — silence progress.
 - `--json` — print a machine-readable report (`{exit, results[link/exit/detail]}`)

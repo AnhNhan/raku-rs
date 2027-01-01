@@ -45,6 +45,13 @@ in the window:
   single-stream ZIP mode is active.
 - `--quiet` — custom **Quiet summary only** checkbox collapsing per-file rows
   while still surfacing errors automatically.
+- `--skip-existing` — custom **Resume** checkbox (`--skip-existing` pill): a file
+  already on disk at its expected size is left untouched and reported as `SKIP`
+  in the per-file rows, so a partly finished transfer only refetches what is
+  missing. Per-file transport only — the hint explains that ZIP modes ignore it.
+  Persisted in `ui.toml`, accepted on startup, mirrored in the CLI preview.
+- `--retries <N>` — not represented: the UI keeps the core's default retry budget
+  (per-file download retries + the jittered URL-mint retries in `rakuten-drive`).
 - **Equivalent CLI bar** — live monospace `rakuten-rs …` preview of the active
   flags and links with one-click **Copy CLI**.
 

@@ -208,6 +208,7 @@ pub fn format_cli_command(
     mode: DownloadMode,
     concurrency: usize,
     quiet: bool,
+    skip_existing: bool,
     links: &[String],
 ) -> String {
     let mut parts = vec!["rakuten-rs".to_string()];
@@ -221,6 +222,10 @@ pub fn format_cli_command(
             if concurrency != 8 {
                 parts.push("--concurrency".to_string());
                 parts.push(concurrency.to_string());
+            }
+            // `--skip-existing` only affects the per-file transport.
+            if skip_existing {
+                parts.push("--skip-existing".to_string());
             }
         }
         DownloadMode::ZipExtract => parts.push("--zip=extract".to_string()),
@@ -256,7 +261,7 @@ mod tests {
     fn builds_equivalent_cli_command() {
         let links = vec!["8BWAL1V1HPBJ".to_string()];
         assert_eq!(
-            format_cli_command(".", DownloadMode::Direct, 8, false, &links),
+            format_cli_command(".", DownloadMode::Direct, 8, false, false, &links),
             "rakuten-rs 8BWAL1V1HPBJ"
         );
         assert_eq!(
@@ -265,17 +270,22 @@ mod tests {
                 DownloadMode::ZipExtract,
                 16,
                 true,
+                false,
                 &links
             ),
             "rakuten-rs --out \"/home/user/My Downloads\" --zip=extract --quiet 8BWAL1V1HPBJ"
         );
         assert_eq!(
-            format_cli_command("/tmp/out", DownloadMode::ZipRaw, 4, false, &links),
+            format_cli_command("/tmp/out", DownloadMode::ZipRaw, 4, false, false, &links),
             "rakuten-rs --out /tmp/out --zip 8BWAL1V1HPBJ"
         );
         assert_eq!(
-            format_cli_command("/tmp/out", DownloadMode::Direct, 16, false, &links),
+            format_cli_command("/tmp/out", DownloadMode::Direct, 16, false, false, &links),
             "rakuten-rs --out /tmp/out --concurrency 16 8BWAL1V1HPBJ"
+        );
+        assert_eq!(
+            format_cli_command("/tmp/out", DownloadMode::Direct, 8, false, true, &links),
+            "rakuten-rs --out /tmp/out --skip-existing 8BWAL1V1HPBJ"
         );
     }
 

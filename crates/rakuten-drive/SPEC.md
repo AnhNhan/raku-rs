@@ -49,14 +49,23 @@ Turn a share link into files on disk. Modules:
   `os_type` + `app_version`; TTL ~3h; mint just-in-time.
 - `zip_url(meta) -> String` — server zip URL (`download/web`); registers the link
   key via `key/search` first (else `NO_SUCH_KEY`).
+- **Minting is retried.** Both endpoints (and `key/search`) answer intermittently
+  with `400 {"error":"403 Forbidden"}` — a server-side hiccup, not a bad request
+  (the identical call succeeds seconds later). `MintPolicy { attempts, base_backoff,
+  max_backoff }` (default 8 attempts, 200 ms doubling to a 4 s cap, jittered so
+  concurrent workers don't stampede) governs it; only transient statuses
+  (`400`/`408`/`429`/`5xx`) and transport errors are retried, permanent ones
+  (`401`/`403`/`404`) fail at once. `ApiClient::with_mint_policy` overrides
+  (tests use `MintPolicy::once()` to count requests).
 - `TransferMeta` / `FileEntry` — serializable value types.
 - `ApiError` — `InvalidKey` / `Expired` / `PasswordProtected` / `Network` /
-  `Unexpected`.
+  `Unexpected`. `Unexpected` carries `"view status 400 Bad Request: {body}"` — the
+  server's own reason, truncated, because the bare status is meaningless here.
 
 ## fetch contract
 
 - `Fetcher::new(api, FetchOptions)` — `concurrency` (default 8), `retries`
-  (default 3).
+  (default 3), `skip_existing` (default false).
 - `fetch_transfer(meta, files, out_dir) -> DownloadReport` — bounded-concurrent
   per-file download with per-file error isolation; serializable ok/failed report.
 - `fetch_transfer_with_progress(…, on_result)` — as above, calling `on_result` per
@@ -66,6 +75,11 @@ Turn a share link into files on disk. Modules:
 - `fetch_file(meta, file, out_dir) -> PathBuf` — mint `view_url`, stream to
   `out_dir/file.path`, verify size, retry with backoff + re-mint; removes partial
   files on failure.
+- **Resume with `skip_existing`** — when set, a file already on disk at exactly
+  `file.size` is never minted or fetched, and reports `Outcome::Skipped` (partial
+  files cannot linger: failures remove them, so a size match means "done").
+- `DownloadReport::succeeded()` / `failed()` / `skipped()` / `placed()` — counts;
+  `placed()` = ok + skipped (files now on disk).
 - `fetch_zip(meta, out_dir) -> PathBuf` — mint `zip_url`, single-stream save as
   `out_dir/{code}.zip`.
 - `fetch_zip_with_progress(meta, out_dir, on_progress) -> PathBuf` — as above,
