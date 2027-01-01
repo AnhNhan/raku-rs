@@ -11,6 +11,7 @@
 //! See `architecture.md` (spec `rakuten-rs-architecture`) for the confirmed
 //! contract.
 
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -43,6 +44,30 @@ pub enum ApiError {
     /// Unexpected status code or an undecodable body.
     #[error("unexpected response: {0}")]
     Unexpected(String),
+    /// Rakuten Drive's service answered with a **raw upstream status** (typically
+    /// `400 {"error":"403 Forbidden"}`) instead of one of its own `SENDY_ERR_*` codes:
+    /// the request was understood and rejected by *their* storage layer. The link and the
+    /// caller are fine; the transfer host is degraded, so retrying now is futile.
+    #[error("{OUTAGE_PREFIX} storage refused the mint: {0}")]
+    UpstreamDenied(String),
+    /// The outage breaker is open: recent mints failed consecutively, so requests are
+    /// being failed locally for a cooldown instead of grinding the endpoint per file.
+    #[error(
+        "{OUTAGE_PREFIX} endpoint paused after {1} consecutive failures (retry in ~{2} s): {0}"
+    )]
+    OutageBackoff(String, u32, u64),
+}
+
+/// Marker prefix shared by every outage-shaped message, so front-ends (and scripts
+/// grepping output) can tell "Rakuten is down" from "this link is bad".
+pub const OUTAGE_PREFIX: &str = "rakuten drive service outage:";
+
+impl ApiError {
+    /// True when the failure is the service's, not the caller's: retrying later can help,
+    /// retrying now cannot.
+    pub fn is_outage(&self) -> bool {
+        matches!(self, Self::UpstreamDenied(_) | Self::OutageBackoff(..))
+    }
 }
 
 /// Transfer metadata returned by [`ApiClient::resolve_meta`].
@@ -120,6 +145,10 @@ struct UrlResponse {
 /// a server-side hiccup, not a malformed request. The web SPA hits the same
 /// wall (its own AWS-SDK client uses `maxTries: 4`). Minting is cheap, tiny and
 /// idempotent, so it gets a larger, jittered budget than a byte download.
+///
+/// When *every* attempt keeps failing the budget stops being the useful knob: the host is
+/// degraded, not unlucky. `outage_threshold` + `outage_cooldown` trip a breaker that fails
+/// fast for a while instead of spending backoff on each of a thousand files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MintPolicy {
     /// Total attempts per call (`1` disables retrying).
@@ -128,6 +157,11 @@ pub struct MintPolicy {
     pub base_backoff: Duration,
     /// Cap on a single backoff sleep.
     pub max_backoff: Duration,
+    /// Consecutive retryable failures (across all workers sharing this client) after which
+    /// the outage breaker opens.
+    pub outage_threshold: u32,
+    /// How long the breaker keeps failing fast once tripped.
+    pub outage_cooldown: Duration,
 }
 
 impl Default for MintPolicy {
@@ -136,6 +170,8 @@ impl Default for MintPolicy {
             attempts: 8,
             base_backoff: Duration::from_millis(200),
             max_backoff: Duration::from_millis(4000),
+            outage_threshold: 20,
+            outage_cooldown: Duration::from_secs(60),
         }
     }
 }
@@ -189,12 +225,109 @@ fn retryable_status(status: reqwest::StatusCode) -> bool {
         || status.is_server_error()
 }
 
+/// `true` when the body is an upstream status the service passed through, rather than one
+/// of its own error codes. Confirmed live: a bad path yields
+/// `{"error":"SENDY_ERR_LINK_NO_SUCH_KEY"}` (an answer about *our* request — final, never
+/// worth retrying), while a storage failure yields `{"error":"403 Forbidden"}` (their
+/// dependency failing — transient, and the signature of a degraded host).
+fn upstream_denial(body: &str) -> bool {
+    let b = body.to_ascii_lowercase();
+    b.contains("403 forbidden") || b.contains("accessdenied") || b.contains("503 service")
+}
+
+/// Process-wide view of the mint endpoints' health, shared by every clone of an
+/// [`ApiClient`] so 8 concurrent workers trip the breaker together instead of each
+/// discovering the outage on its own 8-attempt budget.
+///
+/// Rationale (measured live): a hard storage refusal is 100% for minutes at a time — a
+/// 1000-file transfer would otherwise spend ~18 s of backoff per file, hours of wall clock
+/// and zero progress, before failing every file anyway.
+#[derive(Debug, Default)]
+struct MintHealth {
+    /// Consecutive retryable mint failures (reset by any success).
+    failures: std::sync::atomic::AtomicU32,
+    /// Unix millis until which mints fail fast locally (`0` = closed).
+    open_until_ms: std::sync::atomic::AtomicU64,
+    /// The failure that tripped the breaker, without the shared prefix, so a call that
+    /// never touched the network can still say why it is being refused.
+    reason: std::sync::Mutex<String>,
+}
+
+impl MintHealth {
+    fn record_success(&self) {
+        self.failures.store(0, std::sync::atomic::Ordering::Relaxed);
+        self.open_until_ms
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.reason
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+    }
+
+    /// Remember the failure that tripped the breaker — stripped of the shared prefix, which
+    /// the reporting message adds once. A call refused while the breaker is open never
+    /// reached the network, so this is the only place its explanation can come from.
+    fn note_trip(&self, message: &str) {
+        let stripped = message
+            .strip_prefix(OUTAGE_PREFIX)
+            .unwrap_or(message)
+            .trim()
+            .to_string();
+        *self.reason.lock().unwrap_or_else(|p| p.into_inner()) = stripped;
+    }
+
+    fn trip_reason(&self) -> String {
+        let reason = self
+            .reason
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if reason.is_empty() {
+            "storage refused recent mint requests".to_string()
+        } else {
+            reason
+        }
+    }
+
+    /// Count a failure; open the breaker at `threshold` consecutive failures.
+    fn record_failure(&self, threshold: u32, cooldown: std::time::Duration) -> u32 {
+        use std::sync::atomic::Ordering::Relaxed;
+        let n = self.failures.fetch_add(1, Relaxed) + 1;
+        if n >= threshold {
+            self.open_until_ms
+                .store(now_ms() + cooldown.as_millis() as u64, Relaxed);
+        }
+        n
+    }
+
+    /// Seconds of cooldown left, if the breaker is open.
+    fn cooldown_left(&self) -> Option<std::time::Duration> {
+        let until = self
+            .open_until_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let left = until.checked_sub(now_ms())?;
+        Some(std::time::Duration::from_millis(left))
+    }
+
+    fn failures(&self) -> u32 {
+        self.failures.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 /// Anonymous client for the Rakuten Drive transfer API.
 #[derive(Debug, Clone)]
 pub struct ApiClient {
     http: reqwest::Client,
     api_base: String,
     mint: MintPolicy,
+    health: Arc<MintHealth>,
 }
 
 impl Default for ApiClient {
@@ -215,6 +348,7 @@ impl ApiClient {
             http: reqwest::Client::new(),
             api_base: api_base.into(),
             mint: MintPolicy::default(),
+            health: Arc::new(MintHealth::default()),
         }
     }
 
@@ -227,6 +361,17 @@ impl ApiClient {
     /// The active URL-mint retry budget.
     pub fn mint_policy(&self) -> MintPolicy {
         self.mint
+    }
+
+    /// Whether the outage breaker is currently tripped (shared across clones). Front-ends
+    /// use this to say "Rakuten is refusing downloads" once, instead of once per file.
+    pub fn in_outage(&self) -> bool {
+        self.health.cooldown_left().is_some()
+    }
+
+    /// Consecutive retryable mint failures observed so far.
+    pub fn mint_failures(&self) -> u32 {
+        self.health.failures()
     }
 
     /// Resolve a share link (full `…/dl/{code}` URL or bare code) to metadata.
@@ -426,27 +571,59 @@ impl ApiClient {
     ) -> Result<reqwest::Response, ApiError> {
         let salt = salt_of(body);
         let attempts = self.mint.attempts.max(1);
-        let mut last = ApiError::Unexpected(format!("{what}: no attempt made"));
+        // Only ever assigned before the loop returns; a placeholder would leak into user
+        // output, so a breaker refusal quotes the recorded tripping reason instead.
+        let mut last = None::<ApiError>;
         for attempt in 1..=attempts {
             if attempt > 1 {
                 tokio::time::sleep(jitter(self.mint.backoff(attempt), salt)).await;
             }
+            // Breaker open: fail locally. One probe per cooldown would be nicer, but a
+            // cooldown this short is already the compromise between speed and patience.
+            if let Some(left) = self.health.cooldown_left() {
+                return Err(ApiError::OutageBackoff(
+                    self.health.trip_reason(),
+                    self.health.failures(),
+                    left.as_secs().max(1),
+                ));
+            }
             match self.http.post(url).json(body).send().await {
-                Err(e) => last = ApiError::from(e),
+                Err(e) => {
+                    let e = ApiError::from(e);
+                    self.health
+                        .record_failure(self.mint.outage_threshold, self.mint.outage_cooldown);
+                    last = Some(e);
+                }
                 Ok(resp) => {
                     let status = resp.status();
                     if status.is_success() {
+                        self.health.record_success();
                         return Ok(resp);
                     }
                     let text = resp.text().await.unwrap_or_default();
-                    last = ApiError::Unexpected(describe(what, status, &text));
-                    if !retryable_status(status) {
-                        return Err(last);
+                    let denial = upstream_denial(&text);
+                    let err = if denial {
+                        ApiError::UpstreamDenied(describe(what, status, &text))
+                    } else {
+                        ApiError::Unexpected(describe(what, status, &text))
+                    };
+                    if !retryable_status(status) || !denial {
+                        // Permanent status, or a definitive `SENDY_ERR_*` answer about our
+                        // request: another attempt returns the same thing.
+                        return Err(err);
                     }
+                    if self
+                        .health
+                        .record_failure(self.mint.outage_threshold, self.mint.outage_cooldown)
+                        >= self.mint.outage_threshold
+                    {
+                        self.health.note_trip(&err.to_string());
+                    }
+                    last = Some(err);
                 }
             }
         }
-        Err(last)
+        Err(last.expect("at least one attempt ran, so a failure is recorded"))
     }
 }
 
@@ -480,7 +657,6 @@ fn snippet(body: &str) -> String {
     }
 }
 
-/// Decode a `{url}` mint response, mapping non-success to [`ApiError::Unexpected`].
 /// Extract the share-link code from a full URL or a bare code.
 fn parse_code(input: &str) -> Result<String, ApiError> {
     let input = input.trim();
@@ -650,6 +826,7 @@ mod tests {
             attempts,
             base_backoff: Duration::from_millis(1),
             max_backoff: Duration::from_millis(2),
+            ..Default::default()
         }
     }
 
@@ -815,6 +992,170 @@ mod tests {
             .sum::<u64>()
             / 20;
         assert!(spread > base.as_millis() as u64 / 3, "{spread}");
+    }
+
+    // ---- outage detection + breaker ----
+
+    /// The live signature of a degraded transfer host: HTTP 400 whose body is a raw
+    /// upstream status instead of one of the service's own `SENDY_ERR_*` codes.
+    #[tokio::test]
+    async fn upstream_denial_is_classified_as_an_outage() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(format!("/v1/link/{CODE}/view")))
+            .respond_with(
+                ResponseTemplate::new(400).set_body_bytes(br#"{"error":"403 Forbidden"}"#),
+            )
+            .mount(&server)
+            .await;
+        let client = ApiClient::with_api_base(server.uri()).with_mint_policy(MintPolicy {
+            attempts: 3,
+            base_backoff: Duration::from_millis(1),
+            outage_threshold: 1000, // keep the breaker out of this test's way
+            ..Default::default()
+        });
+        let err = client
+            .view_url(&meta_for(&server.uri()), &entry("a.jpg", 5))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ApiError::UpstreamDenied(_)), "{err:?}");
+        assert!(err.is_outage());
+        assert!(
+            err.to_string().starts_with(OUTAGE_PREFIX),
+            "message must carry the marker: {err}"
+        );
+        assert!(err.to_string().contains("403 Forbidden"), "{err}");
+    }
+
+    /// A `SENDY_ERR_*` answer is about *our* request (bad key, password, expired): final,
+    /// not an outage, and not worth a single retry.
+    #[tokio::test]
+    async fn service_error_codes_are_final_not_outages() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(format!("/v1/link/{CODE}/view")))
+            .respond_with(
+                ResponseTemplate::new(400)
+                    .set_body_bytes(br#"{"error":"SENDY_ERR_LINK_NO_SUCH_KEY"}"#),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = ApiClient::with_api_base(server.uri()).with_mint_policy(fast_policy(8));
+        let err = client
+            .view_url(&meta_for(&server.uri()), &entry("a.jpg", 5))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ApiError::Unexpected(_)), "{err:?}");
+        assert!(!err.is_outage());
+    }
+
+    #[tokio::test]
+    async fn the_breaker_opens_and_then_fails_without_the_network() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(format!("/v1/link/{CODE}/view")))
+            .respond_with(
+                ResponseTemplate::new(400).set_body_bytes(br#"{"error":"403 Forbidden"}"#),
+            )
+            .mount(&server)
+            .await;
+        let client = ApiClient::with_api_base(server.uri()).with_mint_policy(MintPolicy {
+            attempts: 1,
+            outage_threshold: 3,
+            outage_cooldown: Duration::from_secs(60),
+            ..Default::default()
+        });
+        let meta = meta_for(&server.uri());
+        let file = entry("a.jpg", 5);
+        let mut errs = Vec::new();
+        for _ in 0..6 {
+            errs.push(client.view_url(&meta, &file).await.unwrap_err());
+        }
+        // Only the three tripping attempts reached the endpoint; the rest were local.
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
+        assert!(client.in_outage());
+        assert_eq!(client.mint_failures(), 3);
+        assert!(
+            matches!(errs[2], ApiError::UpstreamDenied(_)),
+            "the tripping error names the cause: {:?}",
+            errs[2]
+        );
+        let open = errs.last().unwrap();
+        assert!(matches!(open, ApiError::OutageBackoff(..)), "{open:?}");
+        let msg = open.to_string();
+        assert!(msg.contains("retry in ~60 s"), "{msg}");
+        // The refusal quotes why the breaker tripped — once. (Regression: it used to leak
+        // the never-assigned placeholder and repeat the outage prefix.)
+        assert!(msg.contains("403 Forbidden"), "{msg}");
+        assert!(!msg.contains("no attempt made"), "{msg}");
+        assert_eq!(msg.matches(OUTAGE_PREFIX).count(), 1, "{msg}");
+    }
+
+    /// The breaker must not be a one-way door: after its cooldown the next call probes
+    /// again, and a success closes it for everybody sharing the client.
+    #[tokio::test]
+    async fn the_breaker_closes_after_its_cooldown_when_the_host_recovers() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(format!("/v1/link/{CODE}/view")))
+            .respond_with(
+                ResponseTemplate::new(400).set_body_bytes(br#"{"error":"403 Forbidden"}"#),
+            )
+            .up_to_n_times(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(format!("/v1/link/{CODE}/view")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "url": "https://cdn/u" })),
+            )
+            .mount(&server)
+            .await;
+        let client = ApiClient::with_api_base(server.uri()).with_mint_policy(MintPolicy {
+            attempts: 1,
+            outage_threshold: 2,
+            outage_cooldown: Duration::from_millis(150),
+            ..Default::default()
+        });
+        let meta = meta_for(&server.uri());
+        let file = entry("a.jpg", 5);
+        assert!(client.view_url(&meta, &file).await.is_err());
+        assert!(
+            !client.in_outage(),
+            "one failure is a hiccup, not an outage"
+        );
+        assert!(client.view_url(&meta, &file).await.is_err());
+        assert!(client.in_outage(), "the threshold of 2 trips the breaker");
+
+        // While open, calls fail locally without touching the endpoint.
+        let blocked = client.view_url(&meta, &file).await.unwrap_err();
+        assert!(
+            matches!(blocked, ApiError::OutageBackoff(..)),
+            "{blocked:?}"
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+
+        // Cooldown expires, the host has recovered: the probe succeeds and closes it.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            client.view_url(&meta, &file).await.unwrap(),
+            "https://cdn/u"
+        );
+        assert!(!client.in_outage());
+        assert_eq!(client.mint_failures(), 0);
+    }
+
+    #[test]
+    fn upstream_denial_bodies_are_recognised() {
+        assert!(upstream_denial("{\"error\":\"403 Forbidden\"}\n"));
+        assert!(upstream_denial("<Error><Code>AccessDenied</Code></Error>"));
+        assert!(upstream_denial("503 Service Unavailable"));
+        assert!(!upstream_denial(
+            "{\"error\":\"SENDY_ERR_LINK_NO_SUCH_KEY\"}"
+        ));
+        assert!(!upstream_denial(""));
     }
 
     #[tokio::test]

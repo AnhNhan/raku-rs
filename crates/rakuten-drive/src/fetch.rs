@@ -19,7 +19,7 @@ use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 
-use crate::api::{ApiClient, ApiError, FileEntry, TransferMeta};
+use crate::api::{ApiClient, ApiError, FileEntry, TransferMeta, OUTAGE_PREFIX};
 
 /// Errors surfaced while downloading.
 #[derive(Debug, thiserror::Error)]
@@ -36,6 +36,18 @@ pub enum FetchError {
     HttpStatus(u16),
     #[error("unsafe file path: {0}")]
     InvalidPath(String),
+}
+
+impl FetchError {
+    /// The failure is Rakuten refusing us (their storage layer), not the file or the link.
+    /// Retrying *now* cannot help and each attempt costs a re-mint plus a re-transfer, so the
+    /// retry loops stop instead of grinding the budget out over a thousand files.
+    pub fn is_outage(&self) -> bool {
+        match self {
+            FetchError::Api(a) => a.is_outage(),
+            _ => false,
+        }
+    }
 }
 
 /// Tuning for a download run.
@@ -121,6 +133,17 @@ impl DownloadReport {
         self.results
             .iter()
             .filter(|r| matches!(r.outcome, Outcome::Failed { .. }))
+            .count()
+    }
+
+    /// How many failures were a Rakuten-side outage (their storage refusing the request)
+    /// rather than something wrong with the file. Detected through [`OUTAGE_PREFIX`] in the
+    /// message — that prefix is public and stable precisely so front-ends (and scripts) can
+    /// tell "retry later" from "this link is bad".
+    pub fn outages(&self) -> usize {
+        self.results
+            .iter()
+            .filter(|r| matches!(&r.outcome, Outcome::Failed { error } if error.contains(OUTAGE_PREFIX)))
             .count()
     }
 
@@ -289,6 +312,11 @@ impl Fetcher {
             if attempt_bytes > 0 {
                 on_bytes(-(attempt_bytes as i64));
             }
+            // An outage will not clear inside this file's retry window; the breaker already
+            // knows, so stop burning attempts here and let the run finish reporting.
+            if result.as_ref().err().is_some_and(FetchError::is_outage) {
+                break;
+            }
         }
         // Don't leave a partial / wrong-size file behind on failure.
         tokio::fs::remove_file(&dest).await.ok();
@@ -339,6 +367,9 @@ impl Fetcher {
                 Ok(()) => return Ok(dest),
                 Err(e) => Err(e),
             };
+            if result.as_ref().err().is_some_and(FetchError::is_outage) {
+                break;
+            }
         }
         tokio::fs::remove_file(&dest).await.ok();
         result
@@ -821,6 +852,7 @@ mod tests {
                 attempts: 6,
                 base_backoff: std::time::Duration::from_millis(1),
                 max_backoff: std::time::Duration::from_millis(2),
+                ..Default::default()
             },
         );
         let fetcher = Fetcher::new(api, no_retry());
@@ -887,6 +919,86 @@ mod tests {
             tokio::fs::read(dir.path().join("a.jpg")).await.unwrap(),
             b"hello"
         );
+    }
+
+    /// An outage is not per-file: retrying the same file for 3 more minutes cannot help.
+    /// The mint breaker plus this early exit turn a 1000-file degraded run from ~40 min of
+    /// backoff into seconds.
+    #[tokio::test]
+    async fn an_outage_stops_retrying_the_file() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(format!("/v1/link/{CODE}/view")))
+            .respond_with(
+                ResponseTemplate::new(400).set_body_bytes(br#"{"error":"403 Forbidden"}"#),
+            )
+            .expect(2) // two files, one mint each: no outer retries
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let api = ApiClient::with_api_base(server.uri()).with_mint_policy(crate::api::MintPolicy {
+            attempts: 1,
+            outage_threshold: 1000, // breaker out of the way: this tests the fetch loop
+            ..Default::default()
+        });
+        let fetcher = Fetcher::new(
+            api,
+            FetchOptions {
+                retries: 3,
+                concurrency: 2,
+                ..Default::default()
+            },
+        );
+        let report = fetcher
+            .fetch_transfer(
+                &meta_for(&server.uri()),
+                &[file_entry("a.jpg", 5), file_entry("b.jpg", 5)],
+                dir.path(),
+            )
+            .await;
+        assert_eq!((report.failed(), report.outages()), (2, 2), "{report:?}");
+        assert!(report.results.iter().all(|r| match &r.outcome {
+            crate::fetch::Outcome::Failed { error } => {
+                error.contains(crate::api::OUTAGE_PREFIX)
+            }
+            _ => false,
+        }));
+        assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+    }
+
+    /// A failure that is *not* an outage still gets the full retry budget: a transient
+    /// network blip on one file should not be written off.
+    #[tokio::test]
+    async fn a_final_service_error_still_uses_the_retry_budget() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(format!("/v1/link/{CODE}/view")))
+            .respond_with(
+                ResponseTemplate::new(500).set_body_bytes(br#"{"error":"SENDY_ERR_TRY_AGAIN"}"#),
+            )
+            .expect(3) // retries: 2 -> three attempts, none of them an outage
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let api = ApiClient::with_api_base(server.uri()).with_mint_policy(crate::api::MintPolicy {
+            attempts: 1,
+            ..Default::default()
+        });
+        let fetcher = Fetcher::new(
+            api,
+            FetchOptions {
+                retries: 2,
+                ..Default::default()
+            },
+        );
+        let report = fetcher
+            .fetch_transfer(
+                &meta_for(&server.uri()),
+                &[file_entry("a.jpg", 5)],
+                dir.path(),
+            )
+            .await;
+        assert_eq!((report.failed(), report.outages()), (1, 0), "{report:?}");
     }
 
     #[tokio::test]

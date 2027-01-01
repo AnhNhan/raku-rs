@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, ValueEnum};
-use rakuten_drive::api::{ApiClient, ApiError};
+use rakuten_drive::api::{ApiClient, ApiError, OUTAGE_PREFIX};
 use rakuten_drive::config::Config;
 use rakuten_drive::extract::ExtractError;
 use rakuten_drive::fetch::{FetchError, FetchOptions, Fetcher, Outcome};
@@ -350,6 +350,9 @@ async fn process_link(
                 }
             };
             let dest = out_dir.join(&meta.code);
+            // During a service outage every file fails the same way; one message plus a
+            // count beats a thousand identical lines.
+            let outage_lines = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let report = fetcher
                 .fetch_transfer_with_progress(&meta, &files, &dest, move |r| {
                     if !verbose {
@@ -359,7 +362,20 @@ async fn process_link(
                         Outcome::Ok { .. } => eprintln!("  ok {}", r.path),
                         Outcome::Skipped { .. } => eprintln!("  skipped {}", r.path),
                         Outcome::Failed { error } => {
-                            eprintln!("  FAILED {}: {error}", r.path)
+                            if error.contains(OUTAGE_PREFIX) {
+                                let shown =
+                                    outage_lines.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if shown < 3 {
+                                    eprintln!("  FAILED {}: {error}", r.path);
+                                }
+                                if shown == 3 {
+                                    eprintln!(
+                                        "  … further files failing the same way (service outage)"
+                                    );
+                                }
+                            } else {
+                                eprintln!("  FAILED {}: {error}", r.path);
+                            }
                         }
                     }
                 })
@@ -375,6 +391,17 @@ async fn process_link(
                 } else {
                     eprintln!("  {} ok, {} failed", report.succeeded(), report.failed());
                 }
+                if report.outages() > 0 {
+                    eprintln!(
+                        concat!(
+                            "  note: {} of those failures are Rakuten Drive refusing the ",
+                            "download itself (their storage layer, not this link). Nothing ",
+                            "more to gain now: re-run with --skip-existing once the service ",
+                            "recovers."
+                        ),
+                        report.outages()
+                    );
+                }
             }
             let failures: Vec<_> = report
                 .results
@@ -388,6 +415,9 @@ async fn process_link(
                 .collect();
             let code = if report.failed() == 0 {
                 exit::OK
+            } else if report.outages() == report.failed() {
+                // Every failure was the service, not the transfer: exit 6 (network/service).
+                exit::NETWORK
             } else {
                 exit::INCOMPLETE
             };
@@ -397,6 +427,7 @@ async fn process_link(
                     "succeeded": report.succeeded(),
                     "skipped": report.skipped(),
                     "failed": report.failed(),
+                    "outages": report.outages(),
                     "out_dir": dest.display().to_string(),
                     "failures": failures,
                 }),
@@ -411,6 +442,9 @@ fn api_error_code(e: &ApiError) -> u8 {
         ApiError::Expired => exit::EXPIRED,
         ApiError::PasswordProtected => exit::PROTECTED,
         ApiError::Network(_) => exit::NETWORK,
+        // Their service refusing us is a service condition, not an incomplete file: exit 6
+        // so a script can distinguish "retry later" from "something about this link".
+        ApiError::UpstreamDenied(_) | ApiError::OutageBackoff(..) => exit::NETWORK,
         ApiError::Unexpected(_) => exit::INCOMPLETE,
     }
 }
@@ -475,6 +509,16 @@ mod tests {
         assert_eq!(
             api_error_code(&ApiError::Unexpected("x".into())),
             exit::INCOMPLETE
+        );
+        // A storage refusal is a service condition: exit 6, so a script can tell "retry
+        // later" from "there is something wrong with this link".
+        assert_eq!(
+            api_error_code(&ApiError::UpstreamDenied("view …".into())),
+            exit::NETWORK
+        );
+        assert_eq!(
+            api_error_code(&ApiError::OutageBackoff("view …".into(), 20, 60)),
+            exit::NETWORK
         );
         assert_eq!(
             fetch_error_code(&FetchError::HttpStatus(500)),

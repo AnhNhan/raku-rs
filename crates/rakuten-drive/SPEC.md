@@ -49,18 +49,33 @@ Turn a share link into files on disk. Modules:
   `os_type` + `app_version`; TTL ~3h; mint just-in-time.
 - `zip_url(meta) -> String` — server zip URL (`download/web`); registers the link
   key via `key/search` first (else `NO_SUCH_KEY`).
-- **Minting is retried.** Both endpoints (and `key/search`) answer intermittently
-  with `400 {"error":"403 Forbidden"}` — a server-side hiccup, not a bad request
-  (the identical call succeeds seconds later). `MintPolicy { attempts, base_backoff,
-  max_backoff }` (default 8 attempts, 200 ms doubling to a 4 s cap, jittered so
-  concurrent workers don't stampede) governs it; only transient statuses
-  (`400`/`408`/`429`/`5xx`) and transport errors are retried, permanent ones
-  (`401`/`403`/`404`) fail at once. `ApiClient::with_mint_policy` overrides
+- **Minting is retried, and an outage is recognised.** Both endpoints (and
+  `key/search`) answer `400 {"error":"403 Forbidden"}` — a raw upstream status passed
+  through where the service otherwise speaks in `SENDY_ERR_*`, so it means their
+  storage refused us, not that our request was wrong. `MintPolicy { attempts,
+  base_backoff, max_backoff, outage_threshold, outage_cooldown }` (defaults: 8
+  attempts, 200 ms doubling to a 4 s cap, jittered so concurrent workers don't
+  stampede; breaker at 20 consecutive failures for 60 s) governs it. Only transient
+  statuses (`400`/`408`/`429`/`5xx`) **whose body is an upstream denial** retry:
+  permanent statuses (`401`/`403`/`404`) and definitive `SENDY_ERR_*` answers (e.g.
+  `SENDY_ERR_LINK_NO_SUCH_KEY`) fail at once, because another attempt returns the
+  same bytes. `ApiClient::with_mint_policy` overrides
   (tests use `MintPolicy::once()` to count requests).
+- **Outage breaker.** Failures are counted process-wide (`Arc<MintHealth>` shared by
+  every `ApiClient` clone, so all concurrent workers trip together): at
+  `outage_threshold` mints fail locally for `outage_cooldown` instead of spending
+  ~18 s of backoff on each of a thousand files during an outage that cannot clear
+  inside the run; after the cooldown the next call probes again and any success
+  closes the breaker. `in_outage()` / `mint_failures()` expose the state.
 - `TransferMeta` / `FileEntry` — serializable value types.
 - `ApiError` — `InvalidKey` / `Expired` / `PasswordProtected` / `Network` /
-  `Unexpected`. `Unexpected` carries `"view status 400 Bad Request: {body}"` — the
-  server's own reason, truncated, because the bare status is meaningless here.
+  `Unexpected` / `UpstreamDenied` / `OutageBackoff`. `Unexpected` carries
+  `"view status 400 Bad Request: {body}"` — the server's own reason, truncated, because
+  the bare status is meaningless here. The last two are the outage pair
+  (`is_outage()`): a refusal observed now, and a refusal while the breaker is open.
+  Their messages start with the public constant `OUTAGE_PREFIX`, which is the contract
+  front-ends (and scripts) key on to distinguish "Rakuten is refusing us — retry
+  later" from "this link is bad".
 
 ## fetch contract
 
@@ -93,7 +108,10 @@ Turn a share link into files on disk. Modules:
   makes a second pass idempotent), no size check (the server sends no
   `Content-Length`); the callback returns `false` to stop early without error.
 - `FetchError` — `Api` / `Network` / `Io` / `SizeMismatch` / `HttpStatus` /
-  `InvalidPath`.
+  `InvalidPath`, plus `is_outage()`: an outage error ends a file's retry loop at once
+  (per-file and raw-zip paths) rather than spending the remaining attempts on it.
+- `DownloadReport::outages()` — how many failures were the service refusing us
+  (counted via `OUTAGE_PREFIX`), so a front-end can report "retry later" once.
 
 ## extract contract
 

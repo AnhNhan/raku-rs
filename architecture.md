@@ -46,15 +46,26 @@ The reCAPTCHA-Enterprise / Firebase-App-Check / Cognito traffic the SPA also emi
 belongs to other features (upload, S3-direct) — **not** required for this download
 path. That resolves the earlier "no browser" feasibility risk.
 
-**Minting is flaky (confirmed live).** The two URL-mint calls — `view` and
-`download/web` (and the `key/search` that gates the latter) — intermittently
-answer `400 {"error":"403 Forbidden"}`: the same request succeeds seconds later,
-no file is deterministically broken, whole minutes swing between ~0% and ~70%
-failure, and `list` / `relay/query` stay clean. It is a server-side hiccup (the
-web SPA hits it too — its own S3 client uses `maxTries: 4`). The core mints
-through a bounded, jittered **mint retry budget** (`api::MintPolicy`, default 8
-attempts, 200 ms → 4 s) and keeps the server's body in the error text; a
-remaining failure is a per-file failure, recoverable with `--skip-existing`.
+**Minting fails in two distinct ways (both confirmed live).** The two URL-mint
+calls — `view` and `download/web` (and the `key/search` that gates the latter) —
+answer `400 {"error":"403 Forbidden"}`, a raw upstream status passed through where
+the service otherwise speaks in its own `SENDY_ERR_*` codes. Two regimes:
+
+* *Partial* — the same request succeeds seconds later, no file is deterministically
+  broken, minutes swing between ~0% and ~70% failure. A bounded, jittered **mint
+  retry budget** (`api::MintPolicy`, default 8 attempts, 200 ms → 4 s) absorbs it;
+  what survives is a per-file failure, recoverable with `--skip-existing`.
+* *Total* — 100% failure for minutes at a time across every link (three links owned
+  by different uploaders polled for 120 s: 45/45 failures), while `relay/query`,
+  `list` and `key/search` keep returning 200 **from the same client IP against the
+  same CloudFront distribution**, and browser `Origin` / `Referer` / `User-Agent`
+  headers change nothing. So it is neither an IP block, a per-link quota, nor our
+  request shape: the transfer host has lost access to its own storage. Retrying
+  cannot fix it — only waiting can.
+
+Every mint keeps the server's body in the error text, and both regimes report
+through one marker (`api::OUTAGE_PREFIX`) so front-ends can tell "Rakuten is
+refusing us" from "this link is bad".
 
 ## System shape
 
@@ -126,6 +137,15 @@ reaching into internals, and dependencies run one way (CLI / UI / MCP → core).
   tiny JSON call, so it gets its own budget there (`api::MintPolicy`) instead of
   burning a whole download attempt (re-mint + re-transfer + re-verify) per
   hiccup. Retrying the *bytes* stays cheap (`fetch.retries`, default 3).
+- **A breaker, not infinite patience, for the total regime.** 8 mint attempts × 3 file
+  retries × 1000 files is ~40 minutes of backoff that yields nothing while the host cannot
+  reach its storage, so consecutive failures are counted **process-wide** (an
+  `Arc<MintHealth>` shared by every `ApiClient` clone, hence by all concurrent workers): at
+  `outage_threshold` (default 20) the breaker opens and mints fail locally for
+  `outage_cooldown` (default 60 s), then probe again — one success closes it. Two
+  consequences front-ends rely on: an outage error ends that file's retry loop immediately
+  (`FetchError::is_outage`), and it belongs to the network error class, so a batch says
+  "service down, retry later" instead of "1000 files failed".
 - **Streamed extraction restarts because it is idempotent.** Rewinding a 10 GB
   archive used to be unthinkable, so `--zip=extract` was fail-fast. The extractor
   now keeps a `ResumeIndex` (name → size): on a restart the dead pass's placements

@@ -83,6 +83,8 @@ pub fn classify_api_error(err: &ApiError) -> ErrorClass {
         ApiError::Expired => ErrorClass::Expired,
         ApiError::PasswordProtected => ErrorClass::PasswordProtected,
         ApiError::Network(_) => ErrorClass::Network,
+        // Storage refusal / breaker tripped: the service is degraded, retry later.
+        ApiError::UpstreamDenied(_) | ApiError::OutageBackoff(..) => ErrorClass::Network,
         ApiError::Unexpected(_) => ErrorClass::Other,
     }
 }

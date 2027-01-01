@@ -263,6 +263,10 @@ async fn run_job(
                 "succeeded": report.succeeded(),
                 "skipped": report.skipped(),
                 "failed": report.failed(),
+                // Failures that are Rakuten refusing us, not the files: `retry_later` tells
+                // the caller that another attempt now is pointless.
+                "outages": report.outages(),
+                "retry_later": report.outages() > 0,
                 "out_dir": dest.display().to_string(),
                 "failures": failures,
             }))

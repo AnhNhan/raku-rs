@@ -19,6 +19,13 @@ Provide an intuitive graphical transfer console representing every `rakuten-rs`
 CLI flag and intake path, without owning any download, archive, or verification
 logic of its own.
 
+## Error Classification
+
+Failures are grouped by cause so a card says the right thing: `InvalidLink`,
+`Expired`, `PasswordProtected`, `Network`, `Other`. Rakuten's storage refusals
+(the core's outage errors) classify as **Network** — a degraded service to wait
+out, not a broken link or a broken file.
+
 ## CLI Flag Representation
 
 Every CLI option is both accepted on `rakuten-ui` startup (`rakuten-ui [OPTIONS]

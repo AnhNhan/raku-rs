@@ -139,33 +139,38 @@ budget inside the core — the transfer service fails it intermittently (see
 ### Known server flakiness
 
 Rakuten Drive's private URL-mint endpoints (`view` for per-file, `download/web`
-for the server ZIP) answer intermittently with
-`400 {"error":"403 Forbidden"}` — same request, same file, no pattern, failure
-rates observed live anywhere between 0% and ~70% over stretches of minutes. It
-is a server-side hiccup, not a bad link or a bad file, and it clears on retry:
-the core therefore retries minting (8 attempts, jittered 0.1–4 s backoff, only
-on transient statuses) and surfaces the server's own body in the error text when
-the budget runs out. Files that still fail are reported per-file; re-run with
-`--skip-existing` to fetch only what is missing.
+for the server ZIP) fail in two regimes, both confirmed live, both with the same
+signature — HTTP 400 carrying `{"error":"403 Forbidden"}`, a raw upstream status where
+the service otherwise reports its own `SENDY_ERR_*` codes:
 
-**Dropped streams.** The `--zip=extract` transport is one long-lived body (the
-server ignores `Range` on the generated archive), so on a multi-GB transfer the
-connection can die with 80% of the files already placed — and a stalled body used
-to hang the run forever. Now the client cuts a stream that stops delivering bytes
-for 30 s, **restarts it** (default 2 restarts, `--zip-retries`), and the new pass
-indexes what the dead pass placed so those entries are received and verified
-without being rewritten (`kept` on stderr, `SKIP` in the UI, `unchanged` in the
-report). A restart re-downloads the archive — it protects the tree and the disk,
-not the bandwidth — which is why per-file mode remains the better bulk transport:
-it resumes, is size-verified per file, and retries each file independently.
+- **Partial degradation.** The identical call succeeds seconds later; failure rates
+  swing between 0% and ~70% over stretches of minutes with no per-file pattern. The
+  core retries minting (8 attempts, jittered 0.1–4 s backoff, transient statuses only)
+  and surfaces the server's body when the budget runs out. Remaining failures are
+  per-file; re-run with `--skip-existing` to fetch only what is missing.
+- **Full outage.** 100% failure for minutes at a time across every link — measured over
+  120 s on three transfers owned by three different uploaders: 45/45 mint failures,
+  while `relay/query`, `list` and `key/search` kept answering 200 from the same client
+  IP on the same CloudFront distribution, and browser `Origin`/`Referer`/`User-Agent`
+  headers changed nothing. That rules out an IP block, a per-link quota, and our request
+  shape: their transfer host had lost access to its own storage. Only waiting helps.
 
-Both resume paths meet in the same folder (`<out>/<code>/…`), so a transfer that
-began as `--zip=extract` can be finished per-file:
+So the core does both: it retries what looks like a hiccup, and it *stops* when it is
+an outage. Consecutive failures are counted across all concurrent workers; past 20 the
+endpoint is treated as down for 60 s, files fail fast with a
+`rakuten drive service outage: …` message instead of grinding ~18 s of backoff each, the
+CLI exits `6` (network/service) when every failure is that kind, and `--json` reports
+`outages`.
+
+Bulk intake therefore belongs on a schedule, not a prayer:
 
 ```bash
-rakuten-rs --zip=extract https://www.rakuten-drive.com/dl/<CODE>   # cut at 684/804
-rakuten-rs --skip-existing https://www.rakuten-drive.com/dl/<CODE> # fills the rest
+until rakuten-rs --skip-existing --quiet <CODE> <CODE> <CODE>; do
+  echo "still refusing at $(date)"; sleep 600
+done
 ```
+
+### Desktop UI (`rakuten-ui`)
 
 ### Desktop UI (`rakuten-ui`)
 

@@ -71,6 +71,13 @@ piped. No links and a TTY stdin → usage error. Dedupes preserving order.
 `0` ok · `1` incomplete/other · `2` usage (clap) · `3` invalid link · `4` expired ·
 `5` password-protected · `6` network/API. Batch = max across links.
 
+A per-file run whose failures are *all* Rakuten storage refusals (the service denying its
+own objects — see `rakuten-drive-core`) exits `6`, not `1`: "retry when they recover"
+rather than "some files are bad". Mixed outcomes stay `1`. The `--json` detail carries
+`outages` alongside `succeeded` / `skipped` / `failed`, and stderr prints one `note:`
+line about the outage instead of repeating the same message per file (after three, the
+identical failures collapse to a single `… further files failing the same way` line).
+
 ## Boundary
 
 - Depends on the core (`rakuten-drive`) + `clap` / `tokio`; no download logic.

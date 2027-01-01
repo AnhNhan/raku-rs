@@ -21,7 +21,9 @@ tool hosts. No download logic of its own; the protocol layer is thin wrapping.
   resumes a partly downloaded transfer (per-file mode) or a partly extracted folder
   (`zip-extract`, via the core's `ResumeIndex`).
 - `job_status(job_id)` → `{ status: running|completed|failed, total, done,
-  failed, bytes_done, result?, error? }`. For `zip-extract`, `result` also carries
+  failed, bytes_done, result?, error? }`. Per-file `result` also carries `outages` and
+  `retry_later` — true when the failures were Rakuten's storage refusing us, which no
+  amount of retrying now will change. For `zip-extract`, `result` also carries
   `count_check` (expected/actual files + bytes) and a `warning` when the tree is
   incomplete; status stays `completed`. A restarted stream pass re-reports entries it
   skipped, so the job counts each entry name once (`bytes_done` rewinds with the
