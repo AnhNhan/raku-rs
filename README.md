@@ -116,12 +116,16 @@ cat links.txt | rakuten-rs --quiet
 # Resume a partly finished run: files already on disk at their expected size
 # are left untouched, so only the missing/failed ones are fetched
 rakuten-rs --skip-existing --out ~/Downloads https://www.rakuten-drive.com/dl/<CODE>
+
+# Resume a partly extracted folder (--zip=extract also honours --skip-existing)
+rakuten-rs --zip=extract --skip-existing https://www.rakuten-drive.com/dl/<CODE>
 ```
 
-Other flags: `--concurrency <N>` (parallel files, default 8) and `--retries <N>`
-(retry attempts per file after the first try, default 3). URL *minting* has its
-own bounded, jittered retry budget inside the core — the transfer service fails
-it intermittently (see [Known server flakiness](#known-server-flakiness)).
+Other flags: `--concurrency <N>` (parallel files, default 8), `--retries <N>`
+(retry attempts per file, default 3) and `--zip-retries <N>` (restart attempts for
+`--zip=extract`, default 2). URL *minting* has its own bounded, jittered retry
+budget inside the core — the transfer service fails it intermittently (see
+[Known server flakiness](#known-server-flakiness)).
 
 **Exit codes** (batch runs return the highest code across links):
 - `0` — OK
@@ -144,9 +148,28 @@ on transient statuses) and surfaces the server's own body in the error text when
 the budget runs out. Files that still fail are reported per-file; re-run with
 `--skip-existing` to fetch only what is missing.
 
+**Dropped streams.** The `--zip=extract` transport is one long-lived body (the
+server ignores `Range` on the generated archive), so on a multi-GB transfer the
+connection can die with 80% of the files already placed — and a stalled body used
+to hang the run forever. Now the client cuts a stream that stops delivering bytes
+for 30 s, **restarts it** (default 2 restarts, `--zip-retries`), and the new pass
+indexes what the dead pass placed so those entries are received and verified
+without being rewritten (`kept` on stderr, `SKIP` in the UI, `unchanged` in the
+report). A restart re-downloads the archive — it protects the tree and the disk,
+not the bandwidth — which is why per-file mode remains the better bulk transport:
+it resumes, is size-verified per file, and retries each file independently.
+
+Both resume paths meet in the same folder (`<out>/<code>/…`), so a transfer that
+began as `--zip=extract` can be finished per-file:
+
+```bash
+rakuten-rs --zip=extract https://www.rakuten-drive.com/dl/<CODE>   # cut at 684/804
+rakuten-rs --skip-existing https://www.rakuten-drive.com/dl/<CODE> # fills the rest
+```
+
 ### Desktop UI (`rakuten-ui`)
 
-Launch from your application menu (**raku-rs**) or terminal. Accepts the same startup flags as the CLI (`LINKS`, `--links-file`, `--out`, `--zip[=raw|extract]`, `--concurrency`, `--quiet`, `--skip-existing`) — the last one also lives in the Settings drawer as **Resume**. On Unix, launching a second instance forwards its arguments to the already-open window over a Unix socket in `$XDG_STATE_HOME/rakuten-rs/rakuten-ui.sock`.
+Launch from your application menu (**raku-rs**) or terminal. Accepts the same startup flags as the CLI (`LINKS`, `--links-file`, `--out`, `--zip[=raw|extract]`, `--concurrency`, `--quiet`, `--skip-existing`) — the last one also lives in the Settings drawer as **Resume**, where it covers both per-file and Verified ZIP transfers. On Unix, launching a second instance forwards its arguments to the already-open window over a Unix socket in `$XDG_STATE_HOME/rakuten-rs/rakuten-ui.sock`.
 
 ### MCP Server (`rakuten-mcp`)
 

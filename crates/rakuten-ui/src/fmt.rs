@@ -223,12 +223,18 @@ pub fn format_cli_command(
                 parts.push("--concurrency".to_string());
                 parts.push(concurrency.to_string());
             }
-            // `--skip-existing` only affects the per-file transport.
             if skip_existing {
                 parts.push("--skip-existing".to_string());
             }
         }
-        DownloadMode::ZipExtract => parts.push("--zip=extract".to_string()),
+        DownloadMode::ZipExtract => {
+            parts.push("--zip=extract".to_string());
+            // Resume also applies here: entries already extracted are not rewritten.
+            if skip_existing {
+                parts.push("--skip-existing".to_string());
+            }
+        }
+        // `--skip-existing` has no effect on the single-archive save.
         DownloadMode::ZipRaw => parts.push("--zip".to_string()),
     }
     if quiet {
@@ -286,6 +292,15 @@ mod tests {
         assert_eq!(
             format_cli_command("/tmp/out", DownloadMode::Direct, 8, false, true, &links),
             "rakuten-rs --out /tmp/out --skip-existing 8BWAL1V1HPBJ"
+        );
+        assert_eq!(
+            format_cli_command("/tmp/out", DownloadMode::ZipExtract, 8, false, true, &links),
+            "rakuten-rs --out /tmp/out --zip=extract --skip-existing 8BWAL1V1HPBJ"
+        );
+        assert_eq!(
+            format_cli_command("/tmp/out", DownloadMode::ZipRaw, 8, false, true, &links),
+            "rakuten-rs --out /tmp/out --zip 8BWAL1V1HPBJ",
+            "raw zip ignores resume"
         );
     }
 

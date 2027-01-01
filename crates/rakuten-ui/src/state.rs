@@ -990,7 +990,12 @@ pub fn spawn_drain(mut app: App, mut rx: mpsc::UnboundedReceiver<UiEvent>) {
                         UiEvent::FileDone { id, result } => {
                             if let Some(j) = jobs.iter_mut().find(|j| j.id == id) {
                                 let failed = matches!(result.outcome, Outcome::Failed { .. });
-                                j.file_outcomes.push(result);
+                                // A restarted stream pass re-reports the entries it skipped, so
+                                // one file gets one row: the latest word wins.
+                                match j.file_outcomes.iter_mut().find(|r| r.path == result.path) {
+                                    Some(prev) => *prev = result,
+                                    None => j.file_outcomes.push(result),
+                                }
                                 if failed {
                                     j.expanded = true;
                                 }
@@ -1407,8 +1412,9 @@ async fn process_single_job(
         }
         DownloadMode::ZipExtract => {
             // Unzip-as-we-go: one combined stage; entries land (and rows appear)
-            // while the archive is still downloading. No temp archive; on a
-            // network error the finished, CRC-verified files stay.
+            // while the archive is still downloading. No temp archive; a dropped stream
+            // restarts (keeping the entries already placed) and on final failure the
+            // finished, CRC-verified files stay.
             let dest = out_dir.join(&meta.code);
             let _ = tx.send(UiEvent::Stage {
                 id,
@@ -1419,9 +1425,20 @@ async fn process_single_job(
                 dest: dest.clone(),
             });
 
+            // Resume: the transfer's list tells the extractor which entries are already on
+            // disk at full size, so a re-run neither rewrites nor duplicates them.
+            let resume = if fetcher.skip_existing() {
+                api.list_all_files(&meta)
+                    .await
+                    .map(|files| stream::ResumeIndex::from_files(&files))
+                    .unwrap_or_default()
+            } else {
+                stream::ResumeIndex::new()
+            };
+
             let tx_bytes = tx.clone();
             let tx_file = tx.clone();
-            let result = stream::extract_zip_stream(
+            let result = stream::extract_zip_stream_with(
                 fetcher,
                 &meta,
                 &dest,
@@ -1441,6 +1458,16 @@ async fn process_single_job(
                                 },
                             })
                         }
+                        EntryOutcome::Unchanged => Some(FileResult {
+                            path: ev.name.clone(),
+                            outcome: Outcome::Skipped {
+                                dest: ev
+                                    .dest
+                                    .as_ref()
+                                    .map(|p| p.display().to_string())
+                                    .unwrap_or_default(),
+                            },
+                        }),
                         EntryOutcome::CrcFailed => Some(FileResult {
                             path: ev.name.clone(),
                             outcome: Outcome::Failed {
@@ -1461,11 +1488,9 @@ async fn process_single_job(
                     }
                 }),
                 move |delta| {
-                    let _ = tx_bytes.send(UiEvent::BytesDelta {
-                        id,
-                        delta: delta as i64,
-                    });
+                    let _ = tx_bytes.send(UiEvent::BytesDelta { id, delta });
                 },
+                resume,
             )
             .await;
 

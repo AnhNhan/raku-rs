@@ -65,7 +65,10 @@ Turn a share link into files on disk. Modules:
 ## fetch contract
 
 - `Fetcher::new(api, FetchOptions)` — `concurrency` (default 8), `retries`
-  (default 3), `skip_existing` (default false).
+  (default 3), `zip_retries` (default 2 — streamed-zip restarts, see the stream
+  contract), `stream_idle_timeout` (default 30 s — a `read_timeout` that bounds a
+  **stalled** body, never the length of a legitimate multi-GB transfer),
+  `skip_existing` (default false).
 - `fetch_transfer(meta, files, out_dir) -> DownloadReport` — bounded-concurrent
   per-file download with per-file error isolation; serializable ok/failed report.
 - `fetch_transfer_with_progress(…, on_result)` — as above, calling `on_result` per
@@ -86,8 +89,9 @@ Turn a share link into files on disk. Modules:
   reporting `(written, content_length)` as bytes stream in.
 - `fetch_zip_chunks(meta, on_chunk)` — stream the server zip's bytes to an async
   callback, writing no file (the transport for `stream::extract_zip_stream`).
-  Fail-fast: no retries, no size check (the server sends no `Content-Length`);
-  the callback returns `false` to stop early without error.
+  No retries **here** (restarting is `stream`'s job — it owns the resume index that
+  makes a second pass idempotent), no size check (the server sends no
+  `Content-Length`); the callback returns `false` to stop early without error.
 - `FetchError` — `Api` / `Network` / `Io` / `SizeMismatch` / `HttpStatus` /
   `InvalidPath`.
 
@@ -99,17 +103,19 @@ Turn a share link into files on disk. Modules:
   (names equal or whitespace-variant, keeps the cleaner name), keeps both +
   reports same-name/different-content collisions, preserves folder structure,
   rejects zip-slip paths.
-- `ExtractReport` — `extracted` / `deduped` / `renamed` / `crc_failed` /
-  `skipped_unsafe`.
+- `ExtractReport` — `extracted` / `deduped` / `renamed` / `unchanged` /
+  `crc_failed` / `skipped_unsafe`.
 - `ExtractReport::check_against(meta) -> CountCheck` — compares the kept tree
-  (`unique_files()` = extracted + renamed, and `bytes`) against `meta.file_count`
-  / `file_size`; `CountCheck::ok()` = files and bytes both match. Front-ends warn
-  on a mismatch (decision in `rakuten-rs-architecture`); it does not gate success.
+  (`unique_files()` = extracted + renamed + unchanged, and `bytes`) against
+  `meta.file_count` / `file_size`; `CountCheck::ok()` = files and bytes both match.
+  Front-ends warn on a mismatch (decision in `rakuten-rs-architecture`); it does not
+  gate success.
 - `ExtractError` — `Io` / `Zip` / `UnsafePath`.
 
 ## stream contract
 
-- `StreamExtractor::new(out_dir, on_entry)` / `feed(chunk)` / `finish()` —
+- `StreamExtractor::new(out_dir, on_entry)` / `with_resume(out_dir, on_entry,
+  resume)` / `feed(chunk)` / `finish()` / `placed()` —
   incremental parser for the server zip (blocking file I/O). Stored +
   data-descriptor entries end where a descriptor's sizes equal the bytes seen
   and the next record signature follows; the CRC-32 is checked separately so a
@@ -117,14 +123,32 @@ Turn a share link into files on disk. Modules:
   self-terminates; known-size entries read exactly. Entries stream into
   `.rakuten-part-N` files (removed on any failure/drop) and are renamed into
   place once verified, under `extract`'s dedupe rules.
-- `extract_zip_stream(fetcher, meta, out_dir, on_entry, on_bytes) ->
-  ExtractReport` — async unzip-as-we-go: a bounded channel carries chunks from
-  the fetch loop into a `spawn_blocking` extractor (backpressure keeps memory
-  at a few chunks; blocking I/O stays off the runtime). A fetch error wins over
-  the extractor's symptomatic `Truncated`; an extractor error stops the fetch.
+- `ResumeIndex` (`name → expected size`, whitespace-normalized) — entries the
+  caller vouches for as already on disk. For those the extractor still reads the
+  stream (framing + CRC need the bytes) but opens **no** part file, reporting
+  `EntryOutcome::Unchanged`; if the archive's own size disagrees with the indexed
+  one the entry is reported `crc_failed` rather than trusted. Built from the
+  transfer's file list (`ResumeIndex::from_files`, ambiguous same-name/different-size
+  entries are dropped) or from a dead pass's `placed()`.
+- `extract_zip_stream(fetcher, meta, out_dir, on_entry, on_bytes) -> ExtractReport`
+  / `extract_zip_stream_with(…, resume)` — async unzip-as-we-go: a bounded channel
+  carries chunks from the fetch loop into a `spawn_blocking` extractor
+  (backpressure keeps memory at a few chunks; blocking I/O stays off the runtime).
+  A fetch error wins over the extractor's symptomatic `Truncated`; an extractor
+  error stops the fetch. `on_bytes(delta)` is **signed**: a restart reports the
+  negative of what the dead pass received, so a front-end's counter tracks one
+  archive instead of overshooting.
+- **A dropped stream restarts**, up to `FetchOptions::zip_retries`: each pass seeds
+  its `ResumeIndex` with everything the previous passes placed, so nothing already
+  on disk is rewritten. Only stream-shaped failures restart (`ZipStreamError::Fetch`,
+  `ExtractError::Truncated`); `Malformed` / `Unsupported` / `Io` return immediately —
+  a retry would reproduce them. The endpoint ignores `Range`, so a restart
+  re-downloads from byte 0: it protects the tree and the disk, not the bandwidth.
 - `ZipStreamError` — `Fetch(FetchError)` | `Extract(ExtractError)`.
 - `EntryEvent` / `EntryOutcome` — per-entry callback as each entry completes:
-  extracted / renamed / deduped / crc-failed / skipped-unsafe / directory.
+  extracted / unchanged / renamed / deduped / crc-failed / skipped-unsafe / directory.
+  An entry can be reported more than once across passes (extracted, then unchanged);
+  front-ends key their rows by name.
 - `ExtractReport.central_directory_ok` — the trailing central directory agrees
   with every entry read from the stream (names, CRC-32s, sizes, count); front-ends
   treat a disagreement as incomplete, like CRC failures.
@@ -134,6 +158,12 @@ Turn a share link into files on disk. Modules:
 - **Two-call, consumer-driven pagination** (`resolve_meta` then `list_files`):
   exposes page control for large transfers.
 - **Configurable API base URL**: mock-testable without touching the network.
+- **Transport failures are tested against a raw HTTP server**
+  (`tests/stream_transport.rs`): a mock that can only reply with a complete body cannot
+  express the failures that matter here — a connection that dies mid-entry (promised
+  `Content-Length` never delivered) and one that stalls with the socket open. Both are
+  driven by a `TcpListener` fixture, which also proves a restart completes the tree
+  without rewriting the entries the dead pass placed.
 - **Parallelism = concurrent files** (one streaming GET each); per-file byte-range
   segmentation is deferred.
 - **Zip minting registers the key first** (`key/search`), discovered live —
@@ -148,10 +178,14 @@ Turn a share link into files on disk. Modules:
   to the archive). The trailing central directory is cross-checked against every
   entry so framing and CRCs are fully verified. `extract_zip` (seekable) remains
   for finished archives.
-- **Streaming zip is fail-fast (no retries)**: retrying the generated stream
-  would re-extract over files already placed (collision-renamed copies could
-  duplicate). On failure, finished CRC-verified files stay and the in-flight
-  part file is removed; re-running the transfer starts over.
+- **Streaming zip restarts, because it is now idempotent.** It used to be
+  fail-fast: re-running the generated stream over placed files risked
+  collision-renamed duplicates. `ResumeIndex` removes that — a restart re-reads
+  those entries and writes nothing (`EntryOutcome::Unchanged`), so failures are
+  retried up to `FetchOptions::zip_retries` with the pass's own placements carried
+  forward. Non-retryable causes (malformed archive, unsupported feature, local I/O)
+  still return at once, and on final failure the finished CRC-verified files stay
+  while the in-flight part file is removed.
 
 ## Known limitation (unconfirmed)
 
@@ -161,4 +195,5 @@ Turn a share link into files on disk. Modules:
 
 ## Deferrals
 
-- Per-file byte-range segmentation; resume.
+- Per-file byte-range segmentation; resume **within** one archive stream (the
+  endpoint ignores `Range`, so a restart always re-downloads from byte 0).

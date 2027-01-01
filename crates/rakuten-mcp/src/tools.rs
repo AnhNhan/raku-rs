@@ -290,25 +290,61 @@ async fn run_job(
             let jid = id.to_string();
             let jb = jobs.clone();
             let jidb = id.to_string();
-            let report = stream::extract_zip_stream(
+            let mut counted: std::collections::HashMap<String, EntryOutcome> =
+                std::collections::HashMap::new();
+            let resume = if fetcher.skip_existing() {
+                api.list_all_files(&meta)
+                    .await
+                    .map(|files| stream::ResumeIndex::from_files(&files))
+                    .unwrap_or_default()
+            } else {
+                stream::ResumeIndex::new()
+            };
+            let report = stream::extract_zip_stream_with(
                 &fetcher,
                 &meta,
                 &dest,
                 Box::new(move |ev| {
                     let js = &js;
+                    // A restarted pass re-reports the entries it skipped: count each name
+                    // once, and let a later word about it replace the earlier one.
+                    let prior = counted.insert(ev.name.clone(), ev.outcome);
+                    let was_bad = matches!(
+                        prior,
+                        Some(EntryOutcome::CrcFailed) | Some(EntryOutcome::SkippedUnsafe)
+                    );
+                    let is_bad = matches!(
+                        ev.outcome,
+                        EntryOutcome::CrcFailed | EntryOutcome::SkippedUnsafe
+                    );
+                    let is_dir = matches!(ev.outcome, EntryOutcome::Directory);
                     js.update(&jid, |j| {
-                        j.total += 1;
-                        match ev.outcome {
-                            EntryOutcome::CrcFailed | EntryOutcome::SkippedUnsafe => j.failed += 1,
-                            EntryOutcome::Directory => {}
-                            _ => j.done += 1,
+                        if prior.is_none() && !is_dir {
+                            j.total += 1;
+                        }
+                        match (prior.is_none(), is_dir, was_bad, is_bad) {
+                            (true, false, false, true) => j.failed += 1,
+                            (true, false, _, false) => j.done += 1,
+                            (false, _, true, false) => {
+                                j.failed = j.failed.saturating_sub(1);
+                                j.done += 1;
+                            }
+                            (false, _, false, true) => {
+                                j.done = j.done.saturating_sub(1);
+                                j.failed += 1;
+                            }
+                            _ => {}
                         }
                     });
                 }),
                 move |bytes| {
                     let jb = &jb;
-                    jb.update(&jidb, |j| j.bytes_done += bytes);
+                    // `bytes` goes negative when a restarted pass rewinds the counter.
+                    jb.update(&jidb, |j| {
+                        j.bytes_done = (j.bytes_done as i64 + bytes).max(0) as u64;
+                    });
                 },
+                resume,
             )
             .await
             .map_err(|e| e.to_string())?;

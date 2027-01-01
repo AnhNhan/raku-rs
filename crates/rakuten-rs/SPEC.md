@@ -23,10 +23,15 @@ report results, return meaningful exit codes. No download logic of its own.
 - `--retries <N>` — retry attempts per file after the first try (default 3).
   URL minting has its own bounded, jittered budget in the core
   (`rakuten-drive-core` → api contract).
+- `--zip-retries <N>` — restart attempts for a `--zip=extract` stream after the first
+  try (default 2). Only stream-shaped failures restart; the tree is safe because the
+  new pass skips what the dead pass placed.
 - `--skip-existing` — resume: leave files already on disk at the expected size
-  untouched (per-file mode only). Per-file `--json` detail gains `skipped`, and
-  stderr prints a `skipped` line per file plus an `N ok, M skipped, K failed`
-  summary.
+  untouched. Per-file mode reports `skipped` per file (plus an `N ok, M skipped,
+  K failed` summary and `skipped` in the `--json` detail); `--zip=extract` lists the
+  transfer first and seeds a `ResumeIndex`, so a partly extracted folder is refilled
+  instead of rewritten (stderr prints `resuming: N file(s) already on disk`, then a
+  `kept <entry>` line per untouched entry).
 - `--links-file <FILE>` — read links from a file (one per line).
 - `--quiet` — silence progress.
 - `--json` — print a machine-readable report (`{exit, results[link/exit/detail]}`)
@@ -48,8 +53,9 @@ piped. No links and a TTY stdin → usage error. Dedupes preserving order.
 
 - Per link: `resolve_meta`; then per-file → `list_all` pages +
   `fetch_transfer_with_progress`; raw zip → `fetch_zip`; `--zip=extract` →
-  `extract_zip_stream` to `--out/<code>` (no temp archive; fail-fast, finished
-  files stay).
+  `extract_zip_stream_with` to `--out/<code>` (no temp archive; a dropped stream
+  restarts up to `--zip-retries`, skipping the entries the dead pass placed, and on
+  final failure the finished CRC-verified files stay).
 - `list_all` walks `list_files` pages (200) until `file_count` is reached.
 - Batch: per-link isolation; a bad link never aborts the others; returns the max
   exit code across links.

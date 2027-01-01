@@ -45,11 +45,14 @@ pub struct ExtractReport {
     pub deduped: usize,
     /// Same-name / different-content collisions kept under a disambiguated name.
     pub renamed: usize,
+    /// Entries whose bytes were already on disk (stream restart or `--skip-existing`):
+    /// received, checked against the archive, and **not rewritten**. Counted as kept.
+    pub unchanged: usize,
     /// Entries whose CRC-32 did not match (skipped).
     pub crc_failed: Vec<String>,
     /// Entries with unsafe paths (skipped).
     pub skipped_unsafe: Vec<String>,
-    /// Bytes of the files kept on disk (`extracted` + `renamed`).
+    /// Bytes of the files kept on disk (`extracted` + `renamed` + `unchanged`).
     pub bytes: u64,
     /// File entries present in the archive, duplicates included.
     pub archive_entries: usize,
@@ -89,7 +92,7 @@ impl ExtractReport {
     /// entries (same name or whitespace-only variants with identical bytes). Differing
     /// content under one name is kept, so it counts.
     pub fn unique_files(&self) -> usize {
-        self.extracted + self.renamed
+        self.extracted + self.renamed + self.unchanged
     }
 
     /// Compare against the transfer metadata.

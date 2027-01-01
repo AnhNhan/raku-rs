@@ -651,10 +651,10 @@ fn SettingsDrawer() -> Element {
                                 span { "Keep files already on disk at their full size" }
                             }
                             div { class: "field-hint",
-                                if mode_val == DownloadMode::Direct {
-                                    "Re-run a partly downloaded transfer without refetching finished files"
-                                } else {
-                                    "Only applies to Files (Fast) mode"
+                                match mode_val {
+                                    DownloadMode::Direct => "Re-run a partly downloaded transfer without refetching finished files",
+                                    DownloadMode::ZipExtract => "Re-run a partly extracted folder: entries already on disk at full size are verified and kept, not rewritten",
+                                    DownloadMode::ZipRaw => "No effect when saving the raw .zip (a single archive file)",
                                 }
                             }
                         }

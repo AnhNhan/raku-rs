@@ -21,12 +21,18 @@
 //! one entry is in flight and memory stays at one network chunk, whatever the archive size.
 //!
 //! [`extract_zip_stream`] wires the extractor to a live download: feed it a
-//! [`crate::fetch::Fetcher`] and a transfer, and files land as the bytes arrive.
+//! [`crate::fetch::Fetcher`] and a transfer, and files land as the bytes arrive. A
+//! transport failure **restarts the stream** (bounded by [`crate::fetch::FetchOptions::zip_retries`])
+//! and a restarted pass skips the entries the dead pass already placed — the bytes still
+//! have to arrive (the archive endpoint ignores `Range`), but nothing already on disk is
+//! rewritten. A [`ResumeIndex`] extends the same skipping across runs (`--skip-existing`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicI64;
+use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use flate2::{Decompress, FlushDecompress, Status};
@@ -34,7 +40,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
-use crate::api::TransferMeta;
+use crate::api::{FileEntry, TransferMeta};
 use crate::extract::{
     disambiguate, normalize_name, safe_join, ws_count, ExtractError, ExtractReport, Seen,
 };
@@ -63,6 +69,9 @@ pub enum EntryOutcome {
     Renamed,
     /// Byte-identical to an earlier entry of the same (or whitespace-variant) name: dropped.
     Deduped,
+    /// Already on disk at the expected size: the bytes were received and verified against
+    /// the archive, but **not rewritten** (stream restart or [`ResumeIndex`]).
+    Unchanged,
     /// CRC-32 did not match the descriptor: not kept.
     CrcFailed,
     /// Path would escape the output directory: not kept.
@@ -112,6 +121,8 @@ struct Entry {
     is_dir: bool,
     part: Option<PathBuf>,
     writer: Option<BufWriter<File>>,
+    /// `Some(size)` when a matching file was already on disk: hash the stream, write nothing.
+    resume_size: Option<u64>,
     crc: crc32fast::Hasher,
     sha: Sha256,
     written: u64,
@@ -147,11 +158,89 @@ impl Drop for Entry {
     }
 }
 
+/// Entries the caller believes are already on disk, as `normalized name -> size`.
+///
+/// The stream extractor receives every byte of the archive regardless (the endpoint
+/// ignores `Range`), but for a name in this index whose file is present at the expected
+/// size it hashes the stream, checks it against the archive, and writes nothing — so a
+/// restart or a re-run costs reads instead of a full rewrite of the transfer.
+///
+/// Two sources feed it:
+/// * a dead pass's own placements (those files were CRC-verified as they were written);
+/// * the transfer's file list, for `--skip-existing` across runs — same trust rule as
+///   [`crate::fetch::FetchOptions::skip_existing`]: an exact size match, which holds
+///   because partial files are always removed.
+#[derive(Debug, Clone, Default)]
+pub struct ResumeIndex {
+    sizes: HashMap<String, u64>,
+}
+
+impl ResumeIndex {
+    /// An index that never skips anything.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// From the transfer's own list. Names whose whitespace variants map to more than one
+    /// size are dropped: they cannot be told apart, so nothing is skipped for them.
+    pub fn from_files(files: &[FileEntry]) -> Self {
+        let mut sizes = HashMap::new();
+        let mut ambiguous = HashSet::new();
+        for f in files {
+            let key = normalize_name(&f.path);
+            if ambiguous.contains(&key) {
+                continue;
+            }
+            match sizes.get(&key) {
+                Some(&seen) if seen != f.size => {
+                    sizes.remove(&key);
+                    ambiguous.insert(key);
+                }
+                Some(_) => {}
+                None => {
+                    sizes.insert(key, f.size);
+                }
+            }
+        }
+        Self { sizes }
+    }
+
+    /// Add entries placed by an earlier pass (restart), overriding nothing: same names
+    /// carry the same sizes.
+    fn merge(&mut self, placed: HashMap<String, u64>) {
+        self.sizes.extend(placed);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.sizes.is_empty()
+    }
+
+    /// Number of names this index can skip.
+    pub fn len(&self) -> usize {
+        self.sizes.len()
+    }
+
+    fn expected(&self, entry_name: &str) -> Option<u64> {
+        self.sizes.get(&normalize_name(entry_name)).copied()
+    }
+}
+
+fn file_len(path: &Path) -> Option<u64> {
+    fs::metadata(path)
+        .ok()
+        .filter(|m| m.is_file())
+        .map(|m| m.len())
+}
+
 /// Incremental extractor: [`feed`](Self::feed) network chunks, then [`finish`](Self::finish).
 /// Blocking file I/O; drive it from `spawn_blocking`.
 pub struct StreamExtractor {
     out_dir: PathBuf,
     on_entry: Box<dyn FnMut(&EntryEvent) + Send>,
+    resume: ResumeIndex,
+    /// `normalized name -> size` of every file this run left on disk (placed or skipped),
+    /// handed to the next pass so a restart does not rewrite them.
+    placed: HashMap<String, u64>,
     pending: Vec<u8>,
     scan: usize,
     state: State,
@@ -171,10 +260,22 @@ impl StreamExtractor {
         out_dir: &Path,
         on_entry: Box<dyn FnMut(&EntryEvent) + Send>,
     ) -> Result<Self, ExtractError> {
+        Self::with_resume(out_dir, on_entry, ResumeIndex::new())
+    }
+
+    /// As [`new`](Self::Self::new), but skipping the entries [`resume`](ResumeIndex) vouches
+    /// for (received, verified against the archive, never rewritten).
+    pub fn with_resume(
+        out_dir: &Path,
+        on_entry: Box<dyn FnMut(&EntryEvent) + Send>,
+        resume: ResumeIndex,
+    ) -> Result<Self, ExtractError> {
         fs::create_dir_all(out_dir)?;
         Ok(Self {
             out_dir: out_dir.to_path_buf(),
             on_entry,
+            resume,
+            placed: HashMap::new(),
             pending: Vec::new(),
             scan: 0,
             state: State::Header,
@@ -187,6 +288,11 @@ impl StreamExtractor {
             eocd_total: None,
             part_seq: 0,
         })
+    }
+
+    /// Files this run left on disk (`name -> size`), for seeding a restarted pass.
+    pub fn placed(&self) -> &HashMap<String, u64> {
+        &self.placed
     }
 
     /// Consume the next chunk of the archive. Entries complete (and land on disk) as their
@@ -306,8 +412,15 @@ impl StreamExtractor {
 
         let is_dir = name.ends_with('/');
         let dest = safe_join(&self.out_dir, name.trim_end_matches('/')).ok();
-        let (part, writer) = match (&dest, is_dir) {
-            (Some(dest), false) => {
+        // Already on disk at the indexed size: still read the stream (framing and CRC need
+        // it) but open no part file, so nothing good on disk is rewritten.
+        let resume_size = (!is_dir)
+            .then(|| dest.as_ref().zip(self.resume.expected(&name)))
+            .flatten()
+            .filter(|(dest, want)| want == &file_len(dest).unwrap_or(u64::MAX))
+            .map(|(_, want)| want);
+        let (part, writer) = match (&dest, is_dir, resume_size) {
+            (Some(dest), false, None) => {
                 let parent = dest.parent().unwrap_or(&self.out_dir);
                 fs::create_dir_all(parent)?;
                 self.part_seq += 1;
@@ -323,6 +436,7 @@ impl StreamExtractor {
             is_dir,
             part,
             writer,
+            resume_size,
             crc: crc32fast::Hasher::new(),
             sha: Sha256::new(),
             written: 0,
@@ -483,7 +597,62 @@ impl StreamExtractor {
             self.emit(&name, None, size, EntryOutcome::CrcFailed);
             return Ok(());
         }
+        if e.resume_size.is_some() {
+            return self.keep_existing(e, want_size, &name, size);
+        }
         self.place(&mut e)
+    }
+
+    /// A skipped-by-resume entry: its bytes were read and CRC-checked but never written.
+    /// Keep the file on disk when the archive agrees with the size we trusted; when it
+    /// disagrees, report the entry as failed rather than vouch for a file we cannot rewrite.
+    fn keep_existing(
+        &mut self,
+        e: Entry,
+        want_size: u64,
+        name: &str,
+        size: u64,
+    ) -> Result<(), ExtractError> {
+        let expected = e.resume_size.unwrap_or(size);
+        let Some(dest) = e.dest.clone() else {
+            return Ok(());
+        };
+        if want_size != expected {
+            self.report.crc_failed.push(name.to_string());
+            self.emit(name, None, size, EntryOutcome::CrcFailed);
+            return Ok(());
+        }
+        let norm = normalize_name(name);
+        let hash: [u8; 32] = e.sha.clone().finalize().into();
+        match self.seen.get(&norm).cloned() {
+            // A duplicate of a name already counted this pass: same bytes → dedupe, as `place`
+            // would have; different bytes → nothing left to write, so report it for refetch.
+            Some(prev) if prev.hash == hash => {
+                self.report.deduped += 1;
+                self.emit(name, None, size, EntryOutcome::Deduped);
+                Ok(())
+            }
+            Some(_) => {
+                self.report.crc_failed.push(name.to_string());
+                self.emit(name, None, size, EntryOutcome::CrcFailed);
+                Ok(())
+            }
+            None => {
+                self.seen.insert(
+                    norm.clone(),
+                    Seen {
+                        hash,
+                        name: name.to_string(),
+                        dest: dest.clone(),
+                    },
+                );
+                self.placed.insert(norm, size);
+                self.report.unchanged += 1;
+                self.report.bytes += size;
+                self.emit(name, Some(dest), size, EntryOutcome::Unchanged);
+                Ok(())
+            }
+        }
     }
 
     /// Dedupe rules shared with `extract_zip`: byte-identical same-name / whitespace-variant
@@ -512,13 +681,14 @@ impl StreamExtractor {
             fs::rename(e.part.take().expect("part file"), &disamb)?;
             self.report.renamed += 1;
             self.report.bytes += size;
+            self.placed.insert(norm.clone(), size);
             self.emit(&e.name, Some(disamb), size, EntryOutcome::Renamed);
             return Ok(());
         }
 
         fs::rename(e.part.take().expect("part file"), &dest)?;
         self.seen.insert(
-            norm,
+            norm.clone(),
             Seen {
                 hash,
                 name: e.name.clone(),
@@ -527,6 +697,7 @@ impl StreamExtractor {
         );
         self.report.extracted += 1;
         self.report.bytes += size;
+        self.placed.insert(norm, size);
         self.emit(&e.name, Some(dest), size, EntryOutcome::Extracted);
         Ok(())
     }
@@ -625,49 +796,150 @@ pub enum ZipStreamError {
 /// The async fetch loop hands chunks through a bounded channel to a blocking
 /// [`StreamExtractor`] task, so blocking file I/O stays off the runtime and
 /// backpressure keeps memory at a few chunks whatever the archive size.
-/// `on_entry` fires from that task as each entry completes; `on_bytes(delta)`
-/// reports raw archive bytes received.
+/// `on_entry` fires from that task as each entry completes; `on_bytes(delta)` reports raw
+/// archive bytes received (negative rewinds a front-end's counter when a pass restarts).
 ///
-/// Fail-fast: on a download error the run stops and every entry already
-/// verified and placed is kept (the in-flight `.part` file is removed);
-/// re-running the transfer starts over.
+/// A dropped stream **restarts**, up to [`FetchOptions::zip_retries`](crate::fetch::FetchOptions)
+/// times, and the restarted pass indexes what the dead pass placed so those entries are
+/// received without being rewritten. Malformed / unsupported archives and local I/O errors
+/// return at once — another attempt cannot fix them. The archive endpoint ignores `Range`,
+/// so a restart re-downloads from byte 0: it buys a completed tree and idle disk, not
+/// bandwidth.
 pub async fn extract_zip_stream(
     fetcher: &Fetcher,
     meta: &TransferMeta,
     out_dir: &Path,
     on_entry: Box<dyn FnMut(&EntryEvent) + Send>,
-    on_bytes: impl Fn(u64) + Send + Sync,
+    on_bytes: impl Fn(i64) + Send + Sync,
 ) -> Result<ExtractReport, ZipStreamError> {
+    extract_zip_stream_with(
+        fetcher,
+        meta,
+        out_dir,
+        on_entry,
+        on_bytes,
+        ResumeIndex::new(),
+    )
+    .await
+}
+
+/// As [`extract_zip_stream`], plus an initial [`ResumeIndex`]: entries a *previous run*
+/// left on disk (build the index from the transfer's file list) are skipped by the very
+/// first pass, which is what makes `--skip-existing` work for streamed extraction.
+pub async fn extract_zip_stream_with(
+    fetcher: &Fetcher,
+    meta: &TransferMeta,
+    out_dir: &Path,
+    on_entry: Box<dyn FnMut(&EntryEvent) + Send>,
+    on_bytes: impl Fn(i64) + Send + Sync,
+    resume: ResumeIndex,
+) -> Result<ExtractReport, ZipStreamError> {
+    let restarts = fetcher.zip_restarts();
+    let on_entry = Arc::new(Mutex::new(on_entry));
+    let on_bytes = Arc::new(on_bytes);
+    let mut resume = resume;
+    let mut attempt: u32 = 0;
+    loop {
+        attempt += 1;
+        let received = Arc::new(AtomicI64::new(0));
+        let counter = received.clone();
+        let forwarded = on_bytes.clone();
+        let counted = move |n: i64| {
+            counter.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+            forwarded(n);
+        };
+        let sink = on_entry.clone();
+        let events: Box<dyn FnMut(&EntryEvent) + Send> = Box::new(move |ev| {
+            let mut guard = sink.lock().unwrap_or_else(|p| p.into_inner());
+            guard(ev);
+        });
+        let (result, placed) =
+            run_stream_pass(fetcher, meta, out_dir, events, counted, &resume).await;
+        match result {
+            Ok(report) => return Ok(report),
+            Err(err) => {
+                // What the dead pass placed (or skipped) is still valid: carry it forward.
+                resume.merge(placed);
+                if attempt > restarts || !restartable(&err) {
+                    return Err(err);
+                }
+                let seen = received.load(std::sync::atomic::Ordering::Relaxed);
+                if seen > 0 {
+                    on_bytes(-seen);
+                }
+                tracing::warn!(
+                    "zip stream failed on attempt {attempt}/{}: {err}; restarting with {} entries already on disk",
+                    restarts + 1,
+                    resume.len()
+                );
+            }
+        }
+    }
+}
+
+/// Only a stream that stopped early deserves another try: a bad archive or a local I/O
+/// error reproduces itself, and a multi-GB download spent on it would be pure loss.
+fn restartable(err: &ZipStreamError) -> bool {
+    match err {
+        ZipStreamError::Fetch(_) => true,
+        ZipStreamError::Extract(ExtractError::Truncated(_)) => true,
+        ZipStreamError::Extract(_) => false,
+    }
+}
+
+/// One download + extract pass, returning its outcome with the entries it left on disk
+/// (`normalized name -> size`) so those survive a failure and the next pass skips them.
+async fn run_stream_pass(
+    fetcher: &Fetcher,
+    meta: &TransferMeta,
+    out_dir: &Path,
+    on_entry: Box<dyn FnMut(&EntryEvent) + Send>,
+    on_bytes: impl Fn(i64) + Send + Sync,
+    resume: &ResumeIndex,
+) -> (Result<ExtractReport, ZipStreamError>, HashMap<String, u64>) {
     let (tx, mut rx) = mpsc::channel::<Bytes>(4);
     let out = out_dir.to_path_buf();
-    let extractor = tokio::task::spawn_blocking(move || -> Result<ExtractReport, ExtractError> {
-        let mut ex = StreamExtractor::new(&out, on_entry)?;
-        while let Some(chunk) = rx.blocking_recv() {
-            ex.feed(&chunk)?;
-        }
-        ex.finish()
-    });
+    let resume = resume.clone();
+    let extractor = tokio::task::spawn_blocking(
+        move || -> (Result<ExtractReport, ExtractError>, HashMap<String, u64>) {
+            let mut ex = match StreamExtractor::with_resume(&out, on_entry, resume) {
+                Ok(ex) => ex,
+                Err(e) => return (Err(e), HashMap::new()),
+            };
+            while let Some(chunk) = rx.blocking_recv() {
+                if let Err(e) = ex.feed(&chunk) {
+                    return (Err(e), ex.placed().clone());
+                }
+            }
+            let placed = ex.placed().clone();
+            (ex.finish(), placed)
+        },
+    );
 
     let fetched = fetcher
         .fetch_zip_chunks(meta, |chunk| {
-            on_bytes(chunk.len() as u64);
+            on_bytes(chunk.len() as i64);
             let tx = tx.clone();
             // A failed send means the extractor died; stop fetching, its error wins below.
             async move { tx.send(chunk).await.is_ok() }
         })
         .await;
     drop(tx); // let the extractor drain what is buffered, then finish
-    let extracted = extractor.await;
+    let (extracted, placed) = match extractor.await {
+        Ok(pair) => pair,
+        Err(join) => {
+            let e = ExtractError::Io(io::Error::other(format!("extract task failed: {join}")));
+            return (Err(e.into()), HashMap::new());
+        }
+    };
 
-    match (fetched, extracted) {
+    let result = match (fetched, extracted) {
         // The download failed; the extractor's `Truncated` is a symptom, not the cause.
         (Err(e), _) => Err(e.into()),
-        (_, Ok(Err(e))) => Err(e.into()),
-        (_, Ok(Ok(report))) => Ok(report),
-        (_, Err(join)) => {
-            Err(ExtractError::Io(io::Error::other(format!("extract task failed: {join}"))).into())
-        }
-    }
+        (_, Err(e)) => Err(e.into()),
+        (_, Ok(report)) => Ok(report),
+    };
+    (result, placed)
 }
 
 // ---- byte-level helpers ---------------------------------------------------------------
@@ -893,6 +1165,39 @@ mod tests {
         }
         let report = result.and_then(|()| ex.finish());
         (dir, report, events)
+    }
+
+    fn listed(path: &str, size: u64) -> crate::api::FileEntry {
+        crate::api::FileEntry {
+            path: path.into(),
+            name: String::new(),
+            size,
+            prefix: String::new(),
+            key: "k".into(),
+            downloadable: true,
+            group: CODE.into(),
+        }
+    }
+
+    fn leftovers_at(dir: &std::path::Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            for e in fs::read_dir(&d).into_iter().flatten().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(".rakuten-part")
+                {
+                    out.push(p);
+                }
+            }
+        }
+        out
     }
 
     fn read(dir: &tempfile::TempDir, rel: &str) -> Vec<u8> {
@@ -1150,6 +1455,24 @@ mod tests {
             .await;
     }
 
+    /// Mount only the minting chain (`key/search` -> `download/web`), so a test can
+    /// answer `GET /zip` differently per pass (restart).
+    async fn mount_mint(server: &MockServer) {
+        Mock::given(method("POST"))
+            .and(path(format!("/transfer/v1/key/search/{CODE}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(format!("/v1/link/{CODE}/download/web")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "url": format!("{}/zip", server.uri()) })),
+            )
+            .mount(server)
+            .await;
+    }
+
     #[tokio::test]
     async fn extract_zip_stream_unzips_as_it_downloads() {
         let server = MockServer::start().await;
@@ -1162,7 +1485,7 @@ mod tests {
         );
         let events: Events = Arc::default();
         let sink = events.clone();
-        let bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let bytes = Arc::new(std::sync::atomic::AtomicI64::new(0));
         let counter = bytes.clone();
         let report = extract_zip_stream(
             &fetcher,
@@ -1182,7 +1505,7 @@ mod tests {
         assert!(report.central_directory_ok);
         assert_eq!(
             bytes.load(std::sync::atomic::Ordering::Relaxed),
-            zip.len() as u64
+            zip.len() as i64
         );
         assert_eq!(read(&dir, "a.jpg"), b"hello");
         assert_eq!(read(&dir, "sub/b.jpg"), b"world!");
@@ -1206,7 +1529,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let fetcher = Fetcher::new(
             ApiClient::with_api_base(server.uri()),
-            FetchOptions::default(),
+            FetchOptions {
+                zip_retries: 0,
+                ..Default::default()
+            },
         );
         let err = extract_zip_stream(
             &fetcher,
@@ -1231,10 +1557,13 @@ mod tests {
         let server = MockServer::start().await;
         mount_zip(&server, 500, Vec::new()).await;
         let dir = tempfile::tempdir().unwrap();
-        // Default retries: the streaming path must still try exactly once (expect(1)).
+        // `zip_retries: 0`: the streaming path tries exactly once (mount_zip expect(1)).
         let fetcher = Fetcher::new(
             ApiClient::with_api_base(server.uri()),
-            FetchOptions::default(),
+            FetchOptions {
+                zip_retries: 0,
+                ..Default::default()
+            },
         );
         let err = extract_zip_stream(
             &fetcher,
@@ -1250,5 +1579,293 @@ mod tests {
             "{err:?}"
         );
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn extract_zip_stream_restarts_a_dropped_download() {
+        let server = MockServer::start().await;
+        let zip = archive(&[t("a.jpg", b"hello"), t("sub/b.jpg", b"world!")]);
+        // A dropped stream (HTTP 500 mid-download) then the full archive.
+        mount_mint(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/zip"))
+            .respond_with(ResponseTemplate::new(500))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/zip"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(zip.clone()))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let fetcher = Fetcher::new(
+            ApiClient::with_api_base(server.uri()),
+            FetchOptions {
+                zip_retries: 1,
+                ..Default::default()
+            },
+        );
+        let events: Events = Arc::default();
+        let sink = events.clone();
+        let report = extract_zip_stream(
+            &fetcher,
+            &meta_for(&server.uri()),
+            dir.path(),
+            Box::new(move |ev| sink.lock().unwrap().push((ev.name.clone(), ev.outcome))),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (report.extracted, report.deduped, report.unchanged),
+            (2, 0, 0),
+            "{report:?}"
+        );
+        assert_eq!(read(&dir, "a.jpg"), b"hello");
+        assert_eq!(read(&dir, "sub/b.jpg"), b"world!");
+        assert!(leftovers(&dir).is_empty());
+        // The first pass died before any entry completed, so nothing was skipped.
+        assert!(
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(_, o)| *o == EntryOutcome::Extracted),
+            "{:?}",
+            events.lock().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn extract_zip_stream_restarts_without_rewriting_placed_files() {
+        let server = MockServer::start().await;
+        let zip = archive(&[t("one.bin", b"first"), t("two.bin", &[9u8; 4096])]);
+        mount_mint(&server).await;
+        // Pass 1 delivers `one.bin` and then the connection drops; pass 2 is complete and
+        // must not rewrite the file pass 1 already placed.
+        let cut = {
+            let first = zip.windows(4).position(|w| w == SIG_LOCAL).unwrap();
+            let second = zip[first + 4..]
+                .windows(4)
+                .position(|w| w == SIG_LOCAL)
+                .unwrap()
+                + first
+                + 4;
+            zip[..second + 40].to_vec()
+        };
+        Mock::given(method("GET"))
+            .and(path("/zip"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(cut))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/zip"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(zip.clone()))
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fetcher = Fetcher::new(
+            ApiClient::with_api_base(server.uri()),
+            FetchOptions {
+                zip_retries: 1,
+                ..Default::default()
+            },
+        );
+        let events: Events = Arc::default();
+        let sink = events.clone();
+        let streamed = Arc::new(std::sync::atomic::AtomicI64::new(0));
+        let counter = streamed.clone();
+        let report = extract_zip_stream(
+            &fetcher,
+            &meta_for(&server.uri()),
+            dir.path(),
+            Box::new(move |ev| sink.lock().unwrap().push((ev.name.clone(), ev.outcome))),
+            move |n| {
+                counter.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+            },
+        )
+        .await
+        .unwrap();
+        // Pass 1's dead bytes were rewound, so the counter ends at one archive's worth.
+        assert_eq!(
+            streamed.load(std::sync::atomic::Ordering::Relaxed),
+            zip.len() as i64,
+            "a restart must rewind the caller's byte counter"
+        );
+        assert!(report.central_directory_ok, "{report:?}");
+        assert_eq!(report.unique_files(), 2, "{report:?}");
+        assert_eq!(report.unchanged, 1, "{report:?}");
+        assert_eq!(report.bytes, 5 + 4096, "skipped bytes still count");
+        let seen = events.lock().unwrap().clone();
+        assert!(
+            seen.contains(&("one.bin".to_string(), EntryOutcome::Extracted)),
+            "{seen:?}"
+        );
+        assert!(
+            seen.contains(&("one.bin".to_string(), EntryOutcome::Unchanged)),
+            "{seen:?}"
+        );
+        assert!(leftovers(&dir).is_empty());
+    }
+
+    #[test]
+    fn resume_counts_a_skipped_duplicate_only_once() {
+        // The server zip repeats byte-identical entries; when the name is already on disk
+        // the first becomes `unchanged` and the copy must still dedupe, not double-count.
+        let zip = archive(&[
+            t("a.jpg", b"hello"),
+            t("a.jpg", b"hello"),
+            t("b.jpg", b"world"),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.jpg"), b"hello").unwrap();
+        let resume = ResumeIndex::from_files(&[listed("a.jpg", 5), listed("b.jpg", 5)]);
+        let mut ex = StreamExtractor::with_resume(dir.path(), Box::new(|_| {}), resume).unwrap();
+        ex.feed(&zip).unwrap();
+        let placed = ex.placed().clone();
+        let r = ex.finish().unwrap();
+        assert_eq!(
+            (r.extracted, r.unchanged, r.deduped, r.renamed),
+            (1, 1, 1, 0),
+            "{r:?}"
+        );
+        assert_eq!(r.unique_files(), 2, "{r:?}");
+        assert_eq!(r.bytes, 10, "each unique file counted once");
+        // `placed` is what the next pass may skip: the skipped file belongs in it too.
+        assert_eq!(placed.len(), 2, "{placed:?}");
+        assert!(r.central_directory_ok);
+        assert!(leftovers_at(dir.path()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn resume_index_keeps_an_existing_file_and_writes_the_rest() {
+        let server = MockServer::start().await;
+        let zip = archive(&[t("a.jpg", b"hello"), t("sub/b.jpg", b"world!")]);
+        mount_zip(&server, 200, zip.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        // Same size, different content: the index trusts the size (as `skip_existing` does),
+        // so the file is kept untouched and reported unchanged.
+        fs::write(dir.path().join("a.jpg"), b"HELLO").unwrap();
+        let files = vec![
+            crate::api::FileEntry {
+                path: "a.jpg".into(),
+                name: String::new(),
+                size: 5,
+                prefix: String::new(),
+                key: "k".into(),
+                downloadable: true,
+                group: CODE.into(),
+            },
+            crate::api::FileEntry {
+                path: "sub/b.jpg".into(),
+                name: String::new(),
+                size: 6,
+                prefix: String::new(),
+                key: "k2".into(),
+                downloadable: true,
+                group: CODE.into(),
+            },
+        ];
+        let fetcher = Fetcher::new(
+            ApiClient::with_api_base(server.uri()),
+            FetchOptions::default(),
+        );
+        let report = extract_zip_stream_with(
+            &fetcher,
+            &meta_for(&server.uri()),
+            dir.path(),
+            Box::new(|_| {}),
+            |_| {},
+            ResumeIndex::from_files(&files),
+        )
+        .await
+        .unwrap();
+        assert_eq!((report.extracted, report.unchanged), (1, 1), "{report:?}");
+        assert_eq!(report.unique_files(), 2);
+        assert_eq!(read(&dir, "a.jpg"), b"HELLO", "resume must not rewrite");
+        assert_eq!(read(&dir, "sub/b.jpg"), b"world!");
+        assert!(leftovers(&dir).is_empty());
+    }
+
+    #[tokio::test]
+    async fn resume_index_rewrites_a_short_file() {
+        let server = MockServer::start().await;
+        let zip = archive(&[t("a.jpg", b"hello"), t("sub/b.jpg", b"world!")]);
+        mount_zip(&server, 200, zip.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.jpg"), b"hel").unwrap(); // truncated by an earlier cut
+        let files = vec![
+            crate::api::FileEntry {
+                path: "a.jpg".into(),
+                name: String::new(),
+                size: 5,
+                prefix: String::new(),
+                key: "k".into(),
+                downloadable: true,
+                group: CODE.into(),
+            },
+            crate::api::FileEntry {
+                path: "sub/b.jpg".into(),
+                name: String::new(),
+                size: 6,
+                prefix: String::new(),
+                key: "k2".into(),
+                downloadable: true,
+                group: CODE.into(),
+            },
+        ];
+        let fetcher = Fetcher::new(
+            ApiClient::with_api_base(server.uri()),
+            FetchOptions::default(),
+        );
+        let report = extract_zip_stream_with(
+            &fetcher,
+            &meta_for(&server.uri()),
+            dir.path(),
+            Box::new(|_| {}),
+            |_| {},
+            ResumeIndex::from_files(&files),
+        )
+        .await
+        .unwrap();
+        assert_eq!((report.extracted, report.unchanged), (2, 0), "{report:?}");
+        assert_eq!(read(&dir, "a.jpg"), b"hello");
+    }
+
+    #[test]
+    fn resume_index_drops_ambiguous_names() {
+        let entry = |path: &str, size: u64| crate::api::FileEntry {
+            path: path.into(),
+            name: String::new(),
+            size,
+            prefix: String::new(),
+            key: "k".into(),
+            downloadable: true,
+            group: CODE.into(),
+        };
+        // Whitespace variants of one name with different sizes cannot be told apart.
+        let idx = ResumeIndex::from_files(&[entry("a b.jpg", 5), entry("a  b.jpg", 9)]);
+        assert_eq!(idx.len(), 0);
+        let idx = ResumeIndex::from_files(&[entry("a b.jpg", 5), entry("a  b.jpg", 5)]);
+        assert_eq!(idx.len(), 1);
+        assert_eq!(ResumeIndex::from_files(&[entry("a.jpg", 5)]).len(), 1);
+        assert!(ResumeIndex::new().is_empty());
+    }
+
+    #[test]
+    fn non_transport_errors_are_not_restarted() {
+        let trunc: ZipStreamError = ExtractError::Truncated("x".into()).into();
+        assert!(restartable(&trunc));
+        let fetch: ZipStreamError = FetchError::HttpStatus(500).into();
+        assert!(restartable(&fetch));
+        let bad: ZipStreamError = ExtractError::Malformed("x".into()).into();
+        assert!(!restartable(&bad));
+        let io: ZipStreamError = ExtractError::Io(io::Error::other("disk full")).into();
+        assert!(!restartable(&io));
+        let unsupported: ZipStreamError = ExtractError::Unsupported("method 12".into()).into();
+        assert!(!restartable(&unsupported));
     }
 }

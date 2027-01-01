@@ -71,19 +71,20 @@ A Cargo workspace with four crates:
     anonymous handshake and presigned-URL expiry.
   - **fetch** — download to disk: per-file parallel (size-verified, retried,
     per-file isolated, streaming byte progress, optional `skip_existing` resume),
-    zip save as a single `.zip`, or the zip's bytes streamed to a consumer
-    (fail-fast, no file).
+    zip save as a single `.zip`, or the zip's bytes streamed to a consumer (no file;
+    a stalled body is cut by an idle timeout rather than hanging).
   - **extract** — unzip a finished archive (ZipArchive), CRC-32 verify, dedupe
     byte-identical entries, keep+report collisions; owns the shared dedupe rules
     and report type.
   - **stream** — unzip-as-we-go: a framing parser for the server zip (stored /
     deflated entries with data descriptors), streaming CRC-32 + SHA-256 per
     entry, central-directory cross-check; `extract_zip_stream` drives it from a
-    live download with no temp archive.
+    live download with no temp archive, restarting a dropped stream over an
+    index of what is already on disk (`ResumeIndex`).
 - **`rakuten-rs` — the CLI binary crate.** A thin front-end over the core: link
   intake (args / file / stdin), `--out`, `--zip[=raw|extract]`, `--concurrency`,
-  `--retries`, `--skip-existing`, `--quiet`, per-transfer subfolders, progress to
-  stderr, distinct exit codes. See `rakuten-rs-cli`.
+  `--retries`, `--zip-retries`, `--skip-existing`, `--quiet`, per-transfer subfolders,
+  progress to stderr, distinct exit codes. See `rakuten-rs-cli`.
 - **`rakuten-ui` — the minimal desktop UI crate.** A cross-platform Dioxus Native
   (Blitz / Vello) window for Linux, Windows, and macOS universal (`lipo`). Exposes
   every CLI flag intuitively (`LINKS`, `--links-file`, `--out`,
@@ -113,8 +114,9 @@ reaching into internals, and dependencies run one way (CLI / UI / MCP → core).
   (single-stream, no Range) and **unzip as it downloads** — no temp archive.
   The server zip's data descriptors + stored entries defeat `zip`'s own stream
   reader, so the core parses the framing itself (`stream`; contract in
-  `rakuten-drive-core`). Fail-fast on network errors: finished, CRC-verified
-  files stay. Bare `--zip` saves the raw `.zip`.
+  `rakuten-drive-core`). A dropped stream restarts (bounded, `--zip-retries`) and a
+  restarted pass skips the entries the dead pass already placed. Bare `--zip` saves
+  the raw `.zip`.
 - **Parallel via per-file Range.** Concurrent files and/or byte ranges, bounded by
   a concurrency flag. The zip path is single-stream by server behavior.
 - **Integrity per mode.** Per-file: verify size against the list (+ TLS); no
@@ -123,8 +125,17 @@ reaching into internals, and dependencies run one way (CLI / UI / MCP → core).
 - **Retry minting, not the bytes.** The intermittent mint failure lives on the
   tiny JSON call, so it gets its own budget there (`api::MintPolicy`) instead of
   burning a whole download attempt (re-mint + re-transfer + re-verify) per
-  hiccup. Retrying the *stream* stays cheap (`fetch.retries`, default 3) and the
-  streaming zip path stays fail-fast.
+  hiccup. Retrying the *bytes* stays cheap (`fetch.retries`, default 3).
+- **Streamed extraction restarts because it is idempotent.** Rewinding a 10 GB
+  archive used to be unthinkable, so `--zip=extract` was fail-fast. The extractor
+  now keeps a `ResumeIndex` (name → size): on a restart the dead pass's placements
+  are re-read but **never rewritten**, so a second pass costs bandwidth only (the
+  endpoint ignores `Range`), never the tree. Restarts are bounded (`zip_retries`,
+  default 2) and only for stream-shaped failures — a malformed archive or a local
+  I/O error returns at once, because a retry would reproduce it. The same index,
+  seeded from the transfer's file list, makes `--skip-existing` resume a partly
+  extracted folder across runs. Front-ends receive negative `on_bytes` deltas so a
+  restart rewinds their progress instead of overshooting.
 - **Completeness check warns, not fails.** Verified mode compares the extracted
   tree against the transfer totals (`ExtractReport::check_against`): unique files
   vs `file_count`, kept bytes vs `file_size`. Confirmed live that both count

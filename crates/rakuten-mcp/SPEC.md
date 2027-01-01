@@ -18,11 +18,14 @@ tool hosts. No download logic of its own; the protocol layer is thin wrapping.
 - `list_files(link)` → metadata + full file list JSON.
 - `download(link, out_dir?, mode?, concurrency?, skip_existing?)` → `{ job_id, status }`
   immediately; `mode` = `per-file` (default) | `zip` | `zip-extract`; `skip_existing`
-  resumes a partly downloaded transfer (per-file mode).
+  resumes a partly downloaded transfer (per-file mode) or a partly extracted folder
+  (`zip-extract`, via the core's `ResumeIndex`).
 - `job_status(job_id)` → `{ status: running|completed|failed, total, done,
   failed, bytes_done, result?, error? }`. For `zip-extract`, `result` also carries
   `count_check` (expected/actual files + bytes) and a `warning` when the tree is
-  incomplete; status stays `completed`.
+  incomplete; status stays `completed`. A restarted stream pass re-reports entries it
+  skipped, so the job counts each entry name once (`bytes_done` rewinds with the
+  stream instead of overshooting).
 
 ## Decisions
 

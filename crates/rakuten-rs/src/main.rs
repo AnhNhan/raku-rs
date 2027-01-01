@@ -51,6 +51,10 @@ struct Cli {
     #[arg(long, default_value_t = 3)]
     retries: u32,
 
+    /// Restart attempts for --zip=extract after the first try.
+    #[arg(long, default_value_t = 2)]
+    zip_retries: u32,
+
     /// Resume: leave files already on disk at the expected size untouched.
     #[arg(long)]
     skip_existing: bool,
@@ -121,7 +125,9 @@ async fn main() -> ExitCode {
         FetchOptions {
             concurrency: cli.concurrency,
             retries: cli.retries,
+            zip_retries: cli.zip_retries,
             skip_existing: cli.skip_existing,
+            ..Default::default()
         },
     );
 
@@ -216,11 +222,30 @@ async fn process_link(
             }
         },
         Some(ZipMode::Extract) => {
-            // Unzip-as-we-go: entries land in <out>/<code>/ as the bytes arrive;
-            // no temp archive. Fail-fast on network errors (finished files stay).
+            // Unzip-as-we-go: entries land in <out>/<code>/ as the bytes arrive; no temp
+            // archive. A dropped stream restarts (see `FetchOptions::zip_retries`), skipping
+            // the entries the dead pass already placed.
             let dest = out_dir.join(&meta.code);
             let verbose = cli.verbose();
-            let result = stream::extract_zip_stream(
+            // `--skip-existing` also bridges *between* runs: the transfer's own file list
+            // says which entries are already on disk at full size.
+            let resume = if cli.skip_existing {
+                match api.list_all_files(&meta).await {
+                    Ok(files) => stream::ResumeIndex::from_files(&files),
+                    Err(e) => {
+                        if verbose {
+                            eprintln!("  warning: cannot list files for resume ({e}); extracting everything");
+                        }
+                        stream::ResumeIndex::new()
+                    }
+                }
+            } else {
+                stream::ResumeIndex::new()
+            };
+            if verbose && !resume.is_empty() {
+                eprintln!("  resuming: {} file(s) already on disk", resume.len());
+            }
+            let result = stream::extract_zip_stream_with(
                 fetcher,
                 &meta,
                 &dest,
@@ -230,6 +255,7 @@ async fn process_link(
                     }
                     match ev.outcome {
                         EntryOutcome::Extracted => eprintln!("  ok {}", ev.name),
+                        EntryOutcome::Unchanged => eprintln!("  kept {}", ev.name),
                         EntryOutcome::Renamed => eprintln!("  renamed {}", ev.name),
                         EntryOutcome::Deduped => eprintln!("  deduped {}", ev.name),
                         EntryOutcome::CrcFailed => eprintln!("  CRC-FAILED {}", ev.name),
@@ -238,19 +264,31 @@ async fn process_link(
                     }
                 }),
                 |_| {},
+                resume,
             )
             .await;
             match result {
                 Ok(r) => {
                     let cc = r.check_against(&meta);
                     if verbose {
-                        eprintln!(
-                            "  extracted {} ({} deduped, {} renamed, {} crc-failed)",
-                            r.extracted,
-                            r.deduped,
-                            r.renamed,
-                            r.crc_failed.len()
-                        );
+                        if r.unchanged > 0 {
+                            eprintln!(
+                                "  extracted {} ({} kept, {} deduped, {} renamed, {} crc-failed)",
+                                r.extracted,
+                                r.unchanged,
+                                r.deduped,
+                                r.renamed,
+                                r.crc_failed.len()
+                            );
+                        } else {
+                            eprintln!(
+                                "  extracted {} ({} deduped, {} renamed, {} crc-failed)",
+                                r.extracted,
+                                r.deduped,
+                                r.renamed,
+                                r.crc_failed.len()
+                            );
+                        }
                         if !r.central_directory_ok {
                             eprintln!("  warning: central directory disagrees with the stream");
                         }
@@ -521,9 +559,19 @@ mod tests {
     fn download_tuning_flags() {
         let plain = Cli::parse_from(["rakuten-rs", "CODE"]);
         assert_eq!(plain.retries, 3);
+        assert_eq!(plain.zip_retries, 2);
         assert!(!plain.skip_existing);
-        let tuned = Cli::parse_from(["rakuten-rs", "CODE", "--retries", "6", "--skip-existing"]);
+        let tuned = Cli::parse_from([
+            "rakuten-rs",
+            "CODE",
+            "--retries",
+            "6",
+            "--zip-retries",
+            "0",
+            "--skip-existing",
+        ]);
         assert_eq!(tuned.retries, 6);
+        assert_eq!(tuned.zip_retries, 0);
         assert!(tuned.skip_existing);
     }
 
@@ -578,7 +626,9 @@ mod tests {
             FetchOptions {
                 retries: cli.retries,
                 concurrency: cli.concurrency,
+                zip_retries: cli.zip_retries,
                 skip_existing: cli.skip_existing,
+                ..Default::default()
             },
         );
         let out_dir = cli.resolve_out(&Config::default());

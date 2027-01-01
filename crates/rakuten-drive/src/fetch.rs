@@ -45,10 +45,24 @@ pub struct FetchOptions {
     pub concurrency: usize,
     /// Retry attempts per file after the first try.
     pub retries: u32,
+    /// Restart attempts for a streamed zip (`--zip=extract`) after the first try.
+    ///
+    /// Safe because [`crate::stream::extract_zip_stream_with`] indexes what a dead pass
+    /// already placed, so the new pass receives those bytes without rewriting them. The
+    /// stream cannot resume mid-archive (the endpoint ignores `Range`), so a restart costs
+    /// the full re-download and saves the disk writes.
+    pub zip_retries: u32,
+    /// Fail a stream whose body stops delivering bytes for this long.
+    ///
+    /// Multi-GB transfers legitimately run for a long time, so there is no *total* timeout;
+    /// without an idle one a half-open stream hangs the run forever instead of retrying.
+    pub stream_idle_timeout: std::time::Duration,
     /// Skip a file already on disk at the exact expected size (resume a run).
     ///
     /// A file only survives here if a previous attempt verified its size —
     /// partial writes are removed on failure — so a match means "already done".
+    /// Applies to per-file mode and, through a [`crate::stream::ResumeIndex`], to
+    /// streamed extraction.
     pub skip_existing: bool,
 }
 
@@ -57,6 +71,8 @@ impl Default for FetchOptions {
         Self {
             concurrency: 8,
             retries: 3,
+            zip_retries: 2,
+            stream_idle_timeout: std::time::Duration::from_secs(30),
             skip_existing: false,
         }
     }
@@ -134,11 +150,22 @@ pub struct Fetcher {
 
 impl Fetcher {
     pub fn new(api: ApiClient, opts: FetchOptions) -> Self {
-        Self {
-            api,
-            http: reqwest::Client::new(),
-            opts,
-        }
+        let http = reqwest::Client::builder()
+            // Bounds a *stalled* body, not the whole transfer.
+            .read_timeout(opts.stream_idle_timeout)
+            .build()
+            .unwrap_or_default();
+        Self { api, http, opts }
+    }
+
+    /// Restart attempts for a streamed zip (see [`FetchOptions::zip_retries`]).
+    pub fn zip_restarts(&self) -> u32 {
+        self.opts.zip_retries
+    }
+
+    /// Whether to leave already-complete files alone (see [`FetchOptions::skip_existing`]).
+    pub fn skip_existing(&self) -> bool {
+        self.opts.skip_existing
     }
 
     /// Download every file concurrently (per-file mode), isolating failures.
@@ -334,9 +361,10 @@ impl Fetcher {
     /// Stream the server zip's bytes to `on_chunk` without writing any file —
     /// the transport for [`crate::stream::extract_zip_stream`]'s unzip-as-we-go.
     ///
-    /// Fail-fast: **no retries** (retrying the generated stream would re-extract
-    /// over files already placed) and no size check (the server sends no
-    /// `Content-Length`; truncation is caught by the archive's end record).
+    /// Fail-fast: **no retries here** and no size check (the server sends no
+    /// `Content-Length`; truncation is caught by the archive's end record). Restarting a
+    /// dropped stream is [`crate::stream`]'s job: it owns the entry index that makes a
+    /// second pass idempotent, so retrying here would re-extract over placed files.
     /// The callback returns `false` to stop streaming early without error.
     pub async fn fetch_zip_chunks<F, Fut>(
         &self,

@@ -37,7 +37,9 @@ in the window:
   - **Verified ZIP (extract)** *(`--zip=extract`)* — unzip-as-we-go (no temp
     archive): one "Downloading & extracting…" stage with per-file rows as
     entries land and progress against the API's file count, CRC-32 verification,
-    and whitespace-variant duplicate collapse. A file-count/byte-total mismatch
+    and whitespace-variant duplicate collapse. A dropped stream restarts on its own
+    (rows for entries the dead pass placed flip to `SKIP` instead of duplicating),
+    and progress rewinds rather than overshooting. A file-count/byte-total mismatch
     shows an amber warning banner, but the job stays Done.
   - **Save raw ZIP** *(`--zip`)* — single-stream `<out>/<code>.zip`.
 - `--concurrency <N>` — stepper (`1..=64`, default `8`) + quick presets
@@ -48,10 +50,15 @@ in the window:
 - `--skip-existing` — custom **Resume** checkbox (`--skip-existing` pill): a file
   already on disk at its expected size is left untouched and reported as `SKIP`
   in the per-file rows, so a partly finished transfer only refetches what is
-  missing. Per-file transport only — the hint explains that ZIP modes ignore it.
+  missing. Applies to per-file mode **and** to Verified ZIP (the extractor is
+  seeded from the transfer's file list, so a partly extracted folder is verified
+  and kept rather than rewritten); the hint explains that raw `.zip` ignores it.
   Persisted in `ui.toml`, accepted on startup, mirrored in the CLI preview.
-- `--retries <N>` — not represented: the UI keeps the core's default retry budget
-  (per-file download retries + the jittered URL-mint retries in `rakuten-drive`).
+  Rows are keyed by file name, so a stream restart updates a row instead of adding
+  a second one.
+- `--retries <N>` / `--zip-retries <N>` — not represented: the UI keeps the core's
+  default retry budget (per-file retries, streamed-zip restarts, and the jittered
+  URL-mint retries in `rakuten-drive`).
 - **Equivalent CLI bar** — live monospace `rakuten-rs …` preview of the active
   flags and links with one-click **Copy CLI**.
 
