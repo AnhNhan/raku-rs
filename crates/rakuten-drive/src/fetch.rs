@@ -887,6 +887,59 @@ mod tests {
         assert_eq!(report.skipped(), 1);
         assert_eq!(report.failed(), 0);
         assert!(matches!(report.results[0].outcome, Outcome::Skipped { .. }));
+        // Positive proof, not just an absent mock: the skip happens before minting, so a
+        // resumed file costs the endpoint nothing at all.
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            0,
+            "a skipped file must not mint a URL"
+        );
+    }
+
+    /// What the resume flag is for: during a service outage the already-downloaded half of
+    /// a transfer costs nothing — no mint, no backoff, no outage entry — and only the
+    /// missing files touch the (refusing) endpoint.
+    #[tokio::test]
+    async fn skip_existing_spares_complete_files_during_an_outage() {
+        let server = MockServer::start().await;
+        let meta = meta_for(&server.uri());
+        Mock::given(method("POST"))
+            .and(path(format!("/v1/link/{CODE}/view")))
+            .respond_with(
+                ResponseTemplate::new(400).set_body_bytes(br#"{"error":"403 Forbidden"}"#),
+            )
+            .expect(1) // only the missing file is ever minted
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        tokio::fs::write(&dir.path().join("done.jpg"), b"hello")
+            .await
+            .unwrap();
+        let fetcher = Fetcher::new(
+            ApiClient::with_api_base(server.uri()).with_mint_policy(crate::api::MintPolicy {
+                attempts: 1,
+                ..Default::default()
+            }),
+            FetchOptions {
+                skip_existing: true,
+                retries: 3,
+                ..Default::default()
+            },
+        );
+        let report = fetcher
+            .fetch_transfer(
+                &meta,
+                &[file_entry("done.jpg", 5), file_entry("missing.jpg", 5)],
+                dir.path(),
+            )
+            .await;
+        assert_eq!(report.skipped(), 1);
+        assert_eq!((report.failed(), report.outages()), (1, 1), "{report:?}");
+        assert_eq!(read_at(dir.path().join("done.jpg")), b"hello");
+    }
+
+    fn read_at(path: std::path::PathBuf) -> Vec<u8> {
+        std::fs::read(path).unwrap()
     }
 
     #[tokio::test]
